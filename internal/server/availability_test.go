@@ -166,3 +166,28 @@ func TestModelErrorDoesNotCoolAccount(t *testing.T) {
 		t.Errorf("应记为模型不可用，got state=%v reason=%q", st, reason)
 	}
 }
+
+// TestProbeCadenceIsConservative 守住探针的「不抢用户槽位」底线。
+//
+// 探针不是免费操作：每探一个「账号+模型」就占掉一个上游并发会话槽位
+// （单账号只有 3 个，华为侧释放要 15–60s）。曾经 interval 15 分钟 + idle 10 分钟，
+// 结果是用户有流量时探针刚准备探就被放弃，一旦空闲又连着探同一账号的多个模型，
+// 把 3 个槽位占满，紧随其后的真实请求被判 TM.00001041 去排队。这里把
+// 「不能再更勤」写成断言，免得以后为「让 /v1/models 更及时」把数字改回去。
+func TestProbeCadenceIsConservative(t *testing.T) {
+	if availabilityTTL < probeInterval {
+		t.Fatalf("availabilityTTL(%v) 必须 >= probeInterval(%v)：TTL 更短会让每轮都把已有结论当成未知重探，降频失效", availabilityTTL, probeInterval)
+	}
+	if probeInterval < time.Hour {
+		t.Fatalf("probeInterval(%v) 过密：一次探测占一个上游会话槽位（单账号 3 个），有真实流量时探针只会抢槽位", probeInterval)
+	}
+	if probeIdleBefore < 2*probeGap {
+		t.Fatalf("probeIdleBefore(%v) 必须 >= 2*probeGap(%v)：空闲门槛太短会在刚探完还没释放时又探同一个账号", probeIdleBefore, 2*probeGap)
+	}
+	if probeGap < 20*time.Second {
+		t.Fatalf("probeGap(%v) 过短：上游会话释放实测 >15s，间隔小于 20s 等于连着占槽位", probeGap)
+	}
+	if probeConcurrency != 1 {
+		t.Fatalf("probeConcurrency 必须是 1，当前 %d：并发探测会同时占多个会话槽位", probeConcurrency)
+	}
+}

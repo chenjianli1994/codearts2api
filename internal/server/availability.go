@@ -29,21 +29,30 @@ const (
 	modelAccessDeniedReason = "当前账号无权调用该模型"
 
 	// availabilityTTL 探测结果有效期。套餐/福利变化后最多滞后这么久。
-	availabilityTTL = 30 * time.Minute
+	// **必须 ≥ probeInterval**：TTL 比间隔短的话，每一轮都会把已有结论当成
+	// 「未知」重新探一遍，降频就白降了。
+	availabilityTTL = 2 * time.Hour
 	// probeTimeout 单次探测超时。
 	probeTimeout = 45 * time.Second
 	// probeInterval 后台批量探测间隔。
-	probeInterval = 15 * time.Minute
+	// 一次探测就占掉一个上游会话槽位（单账号只有 3 个，释放要 15–60s），而用户
+	// 全天有真实流量时，真实请求自己就会写结论（markUsable / markUnusable），
+	// 探针纯粹在抢槽位。15 分钟 → 1 小时：新模型的可用性结论最多晚一小时，
+	// 换来用户请求不再被探测挤成 TM.00001041。
+	probeInterval = 60 * time.Minute
 	// probeStartDelay 启动后多久开始首轮探测（避开接入初期的真实请求）。
-	probeStartDelay = 2 * time.Minute
+	probeStartDelay = 5 * time.Minute
 	// probeIdleBefore 账号至少空闲这么久才探测。真实请求本身就会写可用性结论
 	// （成功 markUsable / 失败 markUnusable），探测只是空闲时补齐，避免与用户
 	// 抢上游那 3 个并发会话槽位（槽位释放实测 >15s）。
-	probeIdleBefore = 10 * time.Minute
+	// 10 分钟 → 30 分钟：10 分钟的空闲窗口在有人用的时候几乎永远不成立，
+	// 结果是「刚准备探又被放弃」的空转。
+	probeIdleBefore = 30 * time.Minute
 	// probeGap 两次探测之间的间隔。探针本身是串行的，但它占用的上游会话槽位
 	// 释放很慢（实测 >15s）：连续探 3 个就占满单账号的 3 个并发会话，紧随其后的
 	// 真实请求会被上游判为 TM.00001041 并开始排队。留出释放窗口再探下一个。
-	probeGap = 20 * time.Second
+	// 20s → 30s：留一个完整的上游释放周期，宁可一轮探得慢些。
+	probeGap = 30 * time.Second
 	// probeConcurrency 并发探测数。探测本身会占上游会话槽位（单账号 3 个并发），
 	// 且账号并发锁默认 max_concurrent=1，所以这里也用 1：慢一点，但不能干扰真实请求。
 	probeConcurrency = 1
@@ -267,9 +276,11 @@ func (h *Handler) sweepAvailability() {
 	availability.lastSweep = time.Now()
 	availability.Unlock()
 
-	for _, acct := range h.pendingProbes() {
-		h.probeModel(acct.acct, acct.model)
-	}
+	// 走 runProbes 而不是逐条直调 probeModel：runProbes 会在两次探测之间等
+	// probeGap，让上一个探针占用的上游会话先释放。原先这里直接循环，probeGap
+	// 形同虚设 —— 一轮里连续探同一账号的多个模型，正好把 3 个并发会话占满，
+	// 紧随其后的真实请求就被判 TM.00001041 去排队。
+	h.runProbes(h.pendingProbes())
 }
 
 // pendingProbe 一个待探测的「账号 + 模型」。
