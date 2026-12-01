@@ -866,8 +866,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 华为侧会话释放有十几秒滞后，固定 10s 等待会把首字拖到 20-30s。
 				// 改成 2s 起翻倍、封顶 QueueRetryDelay：短时间内可能刚好赶上释放。
 				delay := queueBackoff(retry, h.cfg.QueueRetryDelay)
-				log.Printf("upstream queue limit retry=%d/%d account=%s, waiting %s",
-					retry+1, h.cfg.QueueMaxAttempts, acct.Name, delay)
+				// 把华为返回的错误原文/状态码一起打出来：否则只知道「撞限流」，
+				// 分不清是并发会话（TM.00001041）、RPS（81101）还是 TPM（81114），
+				// 只能靠猜（2026-12-01 排查 7 个号都被调用时就是卡在这里）。
+				log.Printf("upstream queue limit retry=%d/%d account=%s, waiting %s (code=%d http=%d msg=%s)",
+					retry+1, h.cfg.QueueMaxAttempts, acct.Name, delay,
+					ae.Code, ae.Status, truncateMsg(ae.Message, 200))
 				// 释放锁让其他请求有机会，等待后重新获取
 				h.cfg.Pool.ReleaseLock(acct.Name)
 				// 队列限流是按上游 chat_id 排的：同一条会话被拒后重试仍排在同一条队列，
