@@ -95,7 +95,25 @@ go run ./cmd/models -claim          # 先领取限时福利再查询（幂等，
 网关）会列出当前账号根本没注册的模型（实测 `GLM-5.2-ArkTS-SPARK`、`OpenPangu-2.0-Pro`
 等返回 `InferHub.002002009.404`）。服务会周期性用一条最小请求探测并缓存结论，
 真实请求失败也会被学习（`not registered` / `benefit not found` 记为账号能力问题，
-不会给健康账号记错误冷却）。探测结果缓存 30 分钟。
+不会给健康账号记错误冷却）。探测结果缓存 2 小时、两次探测之间留 30 秒释放窗口（见 `internal/server/availability.go` 的常量）。
+
+### 账号权重（选号优先级）
+
+选号先看资格（健康、有空槽、没过冷却），**资格相同时才比权重**：权重只调顺序，
+不会让一个正在冷却或已满的账号被选中。有效权重 = 账号文件里的 `weight`（手写，
+未设按 1.0）× 「今日净增」档位倍率（净增 > 0 记 `2.0`，否则 `0.5`）。
+
+档位由面板算出后写进 `data/credit_weights.json`（`state_file` 同目录，可用
+`credit_weights_file` 或环境变量 `CA2A_CREDIT_WEIGHTS` 指到别处），服务每 30 秒
+按 mtime 检查一次、变了才重读，所以改完不用重启：
+
+```json
+{"updated_at": 1764..., "tier": {"plus": 2.0, "minus": 0.5},
+ "accounts": {"01a2083b": {"net": 13.48, "tier": "plus", "mult": 2.0}}}
+```
+
+`accounts` 的键是 **uid 前 8 位小写**；`mult` 会被钳在 0.1–10。文件不存在或解析
+失败时不做任何调权（按 1.0 排序），也不会清掉已经读到的倍率。
 
 ### API Key 必填
 

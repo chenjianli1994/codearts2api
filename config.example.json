@@ -6,6 +6,10 @@
   "listen": ":7866",
   "auth_dir": "./auths",
   "state_file": "./data/state.json",
+  // 账号权重快照（面板按「今日净增」两档写入；每 30 秒检查一次 mtime）。
+  // 留空 = 按 state_file 同目录的 credit_weights.json 推断。权重只调「同负载时的
+  // 先后顺序」，不改候选资格：冷却中、并发已满的账号仍然选不中。
+  // "credit_weights_file": "./data/credit_weights.json",
   "default_model": "snap-chat",
   "oauth_callback_host": "",
   "cooldown": {
