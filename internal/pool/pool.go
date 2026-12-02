@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"sort"
 	"sync"
@@ -70,6 +71,12 @@ type Pool struct {
 	state    string
 	mu       sync.Mutex
 	accounts []*Account
+
+	// 今日积分档倍率：面板按「今日净增 = 收入 − 消耗」算好写进
+	// credit_weights.json，这里只读。没有记录时按 1 处理。
+	creditMu        sync.RWMutex
+	creditByUID     map[string]float64
+	creditUpdatedAt int64
 }
 
 // New 构建池。
@@ -300,18 +307,24 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	p.accounts = next
 }
 
-// PickExcluding 挑一个健康账号：优先「还有空闲并发槽位」的，其次槽位占用最少的。
+// PickExcluding 挑一个健康账号：优先「还有空闲并发槽位」的，其次「占用 / 权重」
+// 比值最小的（权重 = 手写权重 × 今日积分档倍率），最后「最久没用」的优先。
 //
-// 原实现只取第一个健康账号，于是所有流量都挤在同一账号上——单账号 max_concurrent=1 时，
-// 第二个账号永远闲置，串行请求又要等华为侧释放上一次会话（十几秒），首字延时被拖到 20-30s。
-// 这里改成按负载挑号，仍保持确定性顺序（同负载取文件顺序靠前的），不引入随机性。
+// 为什么要权重：池子里号的产出能力不一样（今天在赚积分的 vs 今天在亏的），
+// 平均分配会让能干的号闲着、不能干的号占着槽位。权重只调顺序，不改变候选
+// 资格 —— 禁用、冷却、被 tried 排除的号照样跳过。
+//
+// 为什么不是加权随机：随机会让同一份日志里同样的输入给出不同的选号结果，
+// 排查时无法复现。这里用「占用/权重」这个确定性比值，权重高的号在同等
+// 占用下更值得再给一个请求，权重低的号先让位。
 func (p *Pool) PickExcluding(tried map[string]bool) *Account {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	var best *Account
 	bestFree := false
-	bestActive := int(^uint(0) >> 1) // max int
+	bestLoad := math.MaxFloat64
+	var bestRelease time.Time
 	for _, a := range p.accounts {
 		if tried != nil && tried[a.Name] {
 			continue
@@ -320,34 +333,37 @@ func (p *Pool) PickExcluding(tried map[string]bool) *Account {
 		healthy := !a.disabled && now.After(a.coolUntil)
 		active := a.activeConcurrent
 		maxc := a.maxConcurrent
+		release := a.lastRelease
 		a.mu.Unlock()
 		if !healthy {
 			continue
 		}
 		free := active < maxc
-		// 有空槽位的优先；同为空槽再比占用数；占用相同则「最久没用」的优先
-		// （华为侧会话释放要 ~60s，刚用过的账号更容易撞「并发会话数已达上限」）。
+		weight := p.weightOf(a)
+		if weight <= 0 {
+			weight = creditWeightDefault
+		}
+		// +1 是必需的：只用 active/weight 时，两个都空闲的号负载都是 0，
+		// 权重再高也拉不开差距，选号会退化成「按文件顺序」。加 1 之后
+		// 权重在每一层占用上都起作用，而全为 1 时它退化成 active 比较 ——
+		// 与加权重之前的行为逐字一致。
+		load := float64(active+1) / weight
 		if best == nil {
-			best, bestFree, bestActive = a, free, active
+			best, bestFree, bestLoad, bestRelease = a, free, load, release
 			continue
 		}
 		if free != bestFree {
 			if free {
-				best, bestFree, bestActive = a, free, active
+				best, bestFree, bestLoad, bestRelease = a, free, load, release
 			}
 			continue
 		}
-		if active < bestActive {
-			best, bestFree, bestActive = a, free, active
+		if load < bestLoad {
+			best, bestFree, bestLoad, bestRelease = a, free, load, release
 			continue
 		}
-		if active == bestActive {
-			a.mu.Lock()
-			cur, cand := a.lastRelease, best.lastRelease
-			a.mu.Unlock()
-			if cur.Before(cand) {
-				best, bestFree, bestActive = a, free, active
-			}
+		if load == bestLoad && release.Before(bestRelease) {
+			best, bestFree, bestLoad, bestRelease = a, free, load, release
 		}
 	}
 	return best
@@ -529,14 +545,17 @@ func (p *Pool) AcquireLock(name string) bool {
 	return false
 }
 
-// PickOtherIdle 找「除 exclude 之外、健康且还有空闲槽位」的账号；没有则返回 nil。
-// 用途：某个账号被上游排队限流时，立刻换到另一个空闲账号，而不是在同一个账号上等它释放。
+// PickOtherIdle 找「除 exclude 之外、健康且还有空闲槽位」的账号，按
+// 「占用 / 权重」比挑最小的；没有则返回 nil。
+// 用途：某个账号被上游排队限流时，立刻换到另一个空闲账号，而不是在同一个
+// 账号上等它释放。
 func (p *Pool) PickOtherIdle(exclude string) *Account {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	var best *Account
-	bestActive := int(^uint(0) >> 1)
+	bestLoad := math.MaxFloat64
+	var bestRelease time.Time
 	for _, a := range p.accounts {
 		if a.Name == exclude {
 			continue
@@ -545,21 +564,22 @@ func (p *Pool) PickOtherIdle(exclude string) *Account {
 		healthy := !a.disabled && now.After(a.coolUntil)
 		active := a.activeConcurrent
 		maxc := a.maxConcurrent
+		release := a.lastRelease
 		a.mu.Unlock()
 		if !healthy || active >= maxc {
 			continue
 		}
-		if active < bestActive {
-			best, bestActive = a, active
-			continue
+		weight := p.weightOf(a)
+		if weight <= 0 {
+			weight = creditWeightDefault
 		}
-		if best != nil && active == bestActive {
-			a.mu.Lock()
-			cur, cand := a.lastRelease, best.lastRelease
-			a.mu.Unlock()
-			if cur.Before(cand) {
-				best, bestActive = a, active
-			}
+		// +1 是必需的：只用 active/weight 时，两个都空闲的号负载都是 0，
+		// 权重再高也拉不开差距，选号会退化成「按文件顺序」。加 1 之后
+		// 权重在每一层占用上都起作用，而全为 1 时它退化成 active 比较 ——
+		// 与加权重之前的行为逐字一致。
+		load := float64(active+1) / weight
+		if best == nil || load < bestLoad || (load == bestLoad && release.Before(bestRelease)) {
+			best, bestLoad, bestRelease = a, load, release
 		}
 	}
 	return best

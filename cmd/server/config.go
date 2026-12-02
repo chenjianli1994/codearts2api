@@ -17,6 +17,9 @@ type Config struct {
 	APIKey       string `json:"api_key"` // config.json 的 api_key 或 env CA2A_API_KEY（同时存在时 env 优先）
 	AuthDir      string `json:"auth_dir"`
 	StateFile    string `json:"state_file"`
+	// CreditWeightsFile 面板算好的「今日积分档」权重快照；空表示按
+	// StateFile 同目录下的 credit_weights.json 自动推断。
+	CreditWeightsFile string `json:"credit_weights_file"`
 	DefaultModel string `json:"default_model"`
 	// OAuthCallbackHost 可选：远程授权时把回调指向公网地址，让浏览器回调经反向
 	// 代理进入本服务，而不是 127.0.0.1。只有**显式写了端口**才会改写授权链接里的
@@ -246,6 +249,9 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("CA2A_STATE_FILE"); v != "" {
 		c.StateFile = v
+	}
+	if v := os.Getenv("CA2A_CREDIT_WEIGHTS"); v != "" {
+		c.CreditWeightsFile = v
 	}
 	if v := os.Getenv("CA2A_DEFAULT_MODEL"); v != "" {
 		c.DefaultModel = v

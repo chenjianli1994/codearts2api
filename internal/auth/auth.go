@@ -4,6 +4,7 @@ package auth
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,13 @@ type Auth struct {
 	// 绑定：刷新必须用同一密钥对，否则 STS 报 InvalidDPoPHeader。留空表示旧凭证
 	// （刷新时退化为临时密钥，仅在服务端不校验绑定时可用）。
 	DPoPPrivateKey map[string]string `json:"dpop_private_key,omitempty"`
+
+	// Weight 面板里给这个号设的手写权重（默认 1）。选号时与「今日积分档倍率」
+	// 相乘，只影响被选中概率，不改变候选资格。
+	//
+	// 这个字段必须留在结构体里：`Save` 是整结构体 Marshal，结构体里没有的键
+	// 会在上游刷新 token 时被丢掉 —— 面板设的权重就是这么丢的。
+	Weight float64 `json:"weight,omitempty"`
 
 	path string
 	mu   sync.Mutex
@@ -280,4 +288,26 @@ func saveLocked(path string, v any) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// PickWeight 选号用的手写权重：0、负数、NaN、Inf 一律按 1（未设置）处理，
+// 上限 100 —— 防止一次手滑把全池流量压到一个号上。
+func (a *Auth) PickWeight() float64 {
+	if a == nil {
+		return 1
+	}
+	return sanitizeWeight(a.Weight)
+}
+
+// maxPickWeight 手写权重的上限。
+const maxPickWeight = 100.0
+
+func sanitizeWeight(w float64) float64 {
+	if math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 {
+		return 1
+	}
+	if w > maxPickWeight {
+		return maxPickWeight
+	}
+	return w
 }

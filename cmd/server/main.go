@@ -138,6 +138,12 @@ func main() {
 	go sch.Run(ctx)
 	go h.RunConversationGC(ctx)
 	h.StartAvailabilityProber(ctx)
+	// 权重快照：面板每 5 分钟按「今日净增」重算一次，上游 30 秒内读到。
+	weightsPath := cfg.CreditWeightsFile
+	if weightsPath == "" && cfg.StateFile != "" {
+		weightsPath = filepath.Join(filepath.Dir(cfg.StateFile), "credit_weights.json")
+	}
+	p.WatchCreditWeights(weightsPath, 30*time.Second, ctx.Done())
 	upstream.SetUserAgent(cfg.Outbound.UserAgent)
 	upstream.SetSanitizeOutbound(cfg.Features.SanitizeBlacklistFingerprints)
 	upstream.SetReasoningAsContent(cfg.ReasoningAsContent == nil || *cfg.ReasoningAsContent)
