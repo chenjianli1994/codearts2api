@@ -625,13 +625,16 @@ func (c *Client) sendChatV2(ctx context.Context, body map[string]any, traceID st
 	if benefit {
 		httpReq.Header.Set(HeaderMaasType, MaasBenefit)
 	}
-	signRequest(httpReq, raw, cred)
+	// 会话亲和头必须在签名之前写入：signRequest 把「请求里全部头」计入
+	// SignedHeaders，签完再补的 Chat-Id/Session-Id 属于未签名头，网关可以忽略。
+	// （2026-12-03 实测：同一 chat_id 连发第 4 次仍报 TM.00001041，先排除这一条。）
 	if chatID != "" {
 		httpReq.Header.Set("Chat-Id", chatID)
 	}
 	if sessionID != "" {
 		httpReq.Header.Set("Session-Id", sessionID)
 	}
+	signRequest(httpReq, raw, cred)
 	resp, err := c.streamHTTP.Do(httpReq)
 	if err != nil {
 		return nil, err

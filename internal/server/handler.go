@@ -27,12 +27,12 @@ import (
 
 // Config handler 依赖。
 type Config struct {
-	Pool         *pool.Pool
-	Upstream     *upstream.Client
-	APIKey       string
-	MaxRotate    int
+	Pool      *pool.Pool
+	Upstream  *upstream.Client
+	APIKey    string
+	MaxRotate int
 	// Session 会话粘性（B45：面板可改）。
-	Session SessionConfig
+	Session      SessionConfig
 	SoftCooldown time.Duration
 	ErrThreshold int
 	ErrCooldown  time.Duration
@@ -182,7 +182,7 @@ func NewHandler(cfg Config) *Handler {
 	h := &Handler{
 		cfg: cfg, mux: http.NewServeMux(), oauth: newOAuthStore(),
 		access: newAccessLogger(),
-		chats: map[string]string{}, logins: map[string]*pendingLogin{},
+		chats:  map[string]string{}, logins: map[string]*pendingLogin{},
 		convAcct: map[string]convPin{},
 	}
 	h.loadChats()
@@ -793,6 +793,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	var lastErr error
 	var modelAccessErr error
+
+	// 换号时必须重算签名凭证与福利档位：华为按 AK/SK 归属的账号记账，
+	// 只改 acct 会「用旧账号的凭证打新账号的通道」，等于换号没换凭证
+	// （2026-12-03 实测：换号后仍报旧号的 TM.00001041，绑定和日志却记在新号上）。
+	var cred upstream.SignCredential
+	var benefit bool
+
+	applyAccount := func(a *pool.Account) {
+		token, accessKeyID, secretAccessKey := a.Auth.Credentials()
+		cred = upstream.SignCredential{
+			AccessKeyID:     accessKeyID,
+			SecretAccessKey: secretAccessKey,
+			SecurityToken:   token,
+		}
+		benefit = upstream.IsBenefitModel(a.UID, model)
+	}
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		var acct *pool.Account
 		if stickyAcct != "" {
@@ -802,19 +818,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				stickyAcct = ""
 				stickyState = "miss"
 				stickyReset = "unhealthy"
-				acct = h.cfg.Pool.PickExcluding(tried)
+				acct = h.pickAccount(tried, model)
 			} else {
 				tried[acct.Name] = true
 			}
 		}
 		if acct == nil {
-			acct = h.cfg.Pool.PickExcluding(tried)
+			acct = h.pickAccount(tried, model)
 		}
 		if acct == nil {
 			break
 		}
 		tried[acct.Name] = true
-		
+
 		// 先落一条临时绑定：同一个会话在首次请求失败/换号重试时也留在同一个号上，
 		// 不必等成功回包才记（以前只有 storeChat 里写，首个请求失败就等于没绑过）。
 		// 成功时由 storeChat 转正，换号或失败时用 forgetStickyIfProvisional 撤销。
@@ -852,12 +868,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			chatID = randHex(32)
 		}
 
-		token, accessKeyID, secretAccessKey := acct.Auth.Credentials()
-		cred := upstream.SignCredential{
-			AccessKeyID:     accessKeyID,
-			SecretAccessKey: secretAccessKey,
-			SecurityToken:   token,
-		}
+		applyAccount(acct)
 		chatOpts := upstream.ChatOptions{
 			ReasoningEffort: req.ReasoningEffort,
 			MaxTokens:       req.MaxTokens,
@@ -873,10 +884,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var serr error
 		authRetried := false
 		limitStreak := 0
-	switchCount := 0                  // 连续撞队列限流的次数（判分段退避）
-		limitWaited := time.Duration(0)   // 本轮已为限流等掉的时间
+		// borrowed = 这次响应是从别的号借来的（原号在忙）。借来的号不能被写成主绑定。
+		borrowed := false
+		switchCount := 0                // 连续撞队列限流的次数（判分段退避）
+		limitWaited := time.Duration(0) // 本轮已为限流等掉的时间
 		// 限时福利路由按「本次实际使用的账号」判定：账号池里套餐可能不同。
-		benefit := upstream.IsBenefitModel(acct.UID, model)
+		// 命中与否要在本次请求开始时就定死：下面换号会把 stickyState 改成 "miss"，
+		// 若阈值跟着它变，命中会话的「只等不换」预算会在换一次号后失效（实测 12s 内换两次）。
+		wasStickyHit := stickyState == "hit"
 		noteTraffic(acct.UID) // 有真实流量：本轮探测整体避让
 		for retry := 0; retry < h.cfg.QueueMaxAttempts; retry++ {
 			rc, serr = acct.Client.ChatStreamWithOptions(r.Context(), chatID, msgs, "", cred, acct.UserName, model, chatOpts, benefit)
@@ -886,12 +901,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			var ae *upstream.ApiError
 			if errors.As(serr, &ae) && (ae.Status == 401 || ae.Code == 401) && !authRetried && acct.Auth.Refresh() != "" {
 				if rerr := h.cfg.Pool.RefreshToken(acct.Name); rerr == nil {
-					token, accessKeyID, secretAccessKey = acct.Auth.Credentials()
-					cred = upstream.SignCredential{
-						AccessKeyID:     accessKeyID,
-						SecretAccessKey: secretAccessKey,
-						SecurityToken:   token,
-					}
+					applyAccount(acct)
 					authRetried = true
 					log.Printf("upstream 401 account=%s: token refreshed, retrying request once", acct.Name)
 					continue
@@ -917,14 +927,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 15s 仍未拿到槽位，才认定这个号确实排不上，走下面的换号逻辑。
 				// 命中（这条会话上次就在这个号上）时更保守：换号的代价是
 				// 新账号多开一个会话、旧账号的会话还要挂到释放，这正是「越换越满」的来源。
+				// 先把本轮真正会等的时间定下来，再做阈值判断：否则判断用 8s、实际等 10s，
+				// 「累计等 15s 就换号」会被拖到 22s 才升级，远早于华为 ~60s 的释放周期。
+				if limitStreak >= 2 {
+					delay = h.cfg.QueueRetryDelay
+				}
 				streakLimit, waitLimit, switchLimit := 4, 15*time.Second, stickySwitchLimit
-				if stickyState == "hit" {
+				if wasStickyHit {
 					streakLimit, waitLimit, switchLimit = stickyHitStreakLimit, stickyHitWaitLimit, stickyHitSwitchLimit
 				}
 				if !(limitStreak >= streakLimit || limitWaited+delay > waitLimit) {
-					if limitStreak >= 2 {
-						delay = h.cfg.QueueRetryDelay
-					}
 					log.Printf("upstream queue limit streak=%d account=%s, keep sticky, waiting %s (code=%d http=%d msg=%s)",
 						limitStreak, acct.Name, delay, ae.Code, ae.Status, truncateMsg(ae.Message, 200))
 					limitWaited += delay
@@ -940,18 +952,30 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					continue
 				}
-				// 到这里才换号：清本轮绑定（下一轮重新挑），并撤掉临时绑定。
-				if stickyState == "hit" || stickyState == "new" {
-					stickyState = "miss"
+				// 到这里才换号。命中会话走「快响应借用」：这一轮借用别的空闲号立刻返回，
+				// 但**不动主绑定**（不写 storeChat、不清 stickyAcct），下一轮仍优先回原号。
+				// 换号不产生容量 —— 华为是「每号 3 个并发会话」硬上限，借用只是把这一轮
+				// 挪到还有槽位的号上；Bug 1 修好之后，借用才是真换了凭证、真走新号。
+				if wasStickyHit {
+					borrowed = true
 					if stickyReset == "" {
 						stickyReset = "queue_limit"
 					}
+				} else {
+					if stickyState == "hit" || stickyState == "new" {
+						stickyState = "miss"
+						if stickyReset == "" {
+							stickyReset = "queue_limit"
+						}
+					}
+					h.forgetStickyIfProvisional(req.ConversationID, acct.Name)
 				}
-				h.forgetStickyIfProvisional(req.ConversationID, acct.Name)
 				// 队列限流是按上游 chat_id 排的：同一条会话被拒后重试仍排在同一条队列，
 				// 实测能一路等到 50s+；同一时刻新会话却能立刻拿到槽位。因此重试前换一条新会话
 				// （客户端显式指定 chat_id 时不改），并解除账号黏性，让选号可以换号。
-				stickyAcct = ""
+				if !wasStickyHit {
+					stickyAcct = ""
+				}
 				// 注意：这里**不要**给每次重试换新 chat_id。上游按账号统计「并发会话数」，
 				// 每换一次就多一个会话，反而更快撞上限（实测换会话后重试次数从 7 次涨到 9 次）。
 				// 能换号就换号：另一个账号此刻往往是空的，干等这个账号释放要 60s。
@@ -965,7 +989,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 因此：最多换 stickySwitchLimit 次；换到新号后本账号的短退避额度重置
 				// （新账号是新队列，值得再给 3 次机会）；到上限后就老实在这个号上等。
 				if switchCount < switchLimit && retry < 6 {
-				h.feedSessionCounts()
+					h.feedSessionCounts()
 					if alt := h.cfg.Pool.PickOtherIdle(acct.Name); alt != nil {
 						if h.cfg.Pool.AcquireLockWait(alt.Name, 5*time.Second) {
 							log.Printf("upstream queue limit: switch account %s -> %s (retry=%d switch=%d/%d)",
@@ -976,11 +1000,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 								h.cfg.Pool.ReleaseLock(alt.Name)
 								return
 							}
-							acct = alt
-							switchCount++
-							limitStreak = 0
-							limitWaited = 0
-							continue
+							if ok, verr := h.cfg.Pool.Validate(alt); verr != nil || !ok {
+								// 换到的号自己可能已经不可用（token 过期/被禁用）：放弃这次换号，
+								// 留在原账号上继续等，别把请求丢给一个必然失败的号。
+								h.cfg.Pool.ReleaseLock(alt.Name)
+								log.Printf("upstream queue limit: alt %s unusable (ok=%v err=%v), stay on %s",
+									alt.Name, ok, verr, acct.Name)
+							} else {
+								acct = alt
+								// 换号必须重算签名凭证与福利档位：华为按 AK/SK 归属的账号记账，
+								// 复用旧凭证等于「换号没换凭证」（2026-12-03 实测）。
+								applyAccount(acct)
+								authRetried = false
+								switchCount++
+								limitStreak = 0
+								limitWaited = 0
+								continue
+							}
 						}
 					}
 				}
@@ -1054,6 +1090,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 
 		storeChat := func() {
+			// 借用来的号不能写成主绑定：否则每次限流都把这条会话漂到一个新号上。
+			if borrowed {
+				return
+			}
 			// 仅缓存显式会话，便于同 conversation_id 续聊；不把一次性测连写进账号默认会话。
 			if !explicitChat {
 				return
@@ -1410,7 +1450,6 @@ func queueBackoff(retry int, fallback time.Duration) time.Duration {
 	return d
 }
 
-
 // stickyLimitEscalated 判断「撞队列限流」要不要升级成换号。
 //
 // 轻负载下一次限流通常只是赶上了会话释放的滞后窗口（华为侧 10–20s），同号短退避
@@ -1431,8 +1470,8 @@ const stickySwitchLimit = 2
 // 而旧账号那个会话要等空闲释放，换号本身就在吃「每号 3 个并发会话」的额度。
 // 所以对命中的会话把门槛抬高、把换号次数压到 1 次。
 const (
-	stickyHitStreakLimit = 8
-	stickyHitWaitLimit   = 30 * time.Second
+	stickyHitStreakLimit = 2
+	stickyHitWaitLimit   = 4 * time.Second
 	stickyHitSwitchLimit = 1
 )
 

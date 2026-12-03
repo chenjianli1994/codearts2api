@@ -1,6 +1,8 @@
 package server
 
 import (
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -149,15 +151,36 @@ func TestStickySwitchBudgetIsSmall(t *testing.T) {
 
 // 已绑定会话必须比新会话更「耐心」：换号会在新账号上新开一个华为会话，
 // 旧账号那个还要挂到空闲释放，换号本身就在吃「每号 3 个并发会话」的额度。
-func TestStickyHitIsMorePatientThanNew(t *testing.T) {
-	if stickyHitStreakLimit <= 4 {
-		t.Fatalf("命中会话的门槛 %d 不该比新会话（4）更激进", stickyHitStreakLimit)
+// 命中的会话走「快响应借用」而不是死等：等一小会儿就借别的号返回（2026-12-03 实测
+// 同一 chat_id 连发第 3 次就会撞 TM.00001041，死等要 22-30s，借用只要 2-3s）。
+func TestStickyHitBorrowsQuicklyInsteadOfWaiting(t *testing.T) {
+	if stickyHitStreakLimit > 3 {
+		t.Fatalf("命中会话应该更快决定借用，门槛 %d 太大", stickyHitStreakLimit)
 	}
-	if stickyHitWaitLimit <= 15*time.Second {
-		t.Fatalf("命中会话的等待上限 %v 不该比新会话（15s）更短", stickyHitWaitLimit)
+	if stickyHitWaitLimit > 6*time.Second {
+		t.Fatalf("命中会话借用前的等待 %v 太长（客户端会卡住）", stickyHitWaitLimit)
 	}
 	if stickyHitSwitchLimit >= stickySwitchLimit {
 		t.Fatalf("命中会话的换号预算 %d 必须小于新会话的 %d", stickyHitSwitchLimit, stickySwitchLimit)
+	}
+}
+
+// 借用来的号不能被写成主绑定：否则每次限流都会把这条会话漂到一个新号上。
+// 这是源码级守卫（行为要靠真机验证，见 docs/状态索引.md 的 B69 补充③）。
+func TestStickyBorrowDoesNotOverwriteBinding(t *testing.T) {
+	raw, err := os.ReadFile("handler.go")
+	if err != nil {
+		t.Fatalf("读 handler.go 失败：%v", err)
+	}
+	src := string(raw)
+	if !strings.Contains(src, "borrowed := false") {
+		t.Fatal("缺少 borrowed 标记：命中会话借用时无法区分主绑定")
+	}
+	if !strings.Contains(src, "if borrowed {") {
+		t.Fatal("storeChat 缺少 borrowed 守卫：借用会把主绑定改到借来的号上")
+	}
+	if !strings.Contains(src, "if !wasStickyHit {") {
+		t.Fatal("清 stickyAcct 的代码没有按 wasStickyHit 分支：借用会丢掉主绑定")
 	}
 }
 
