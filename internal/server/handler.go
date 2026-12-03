@@ -862,7 +862,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var rc io.ReadCloser
 		var serr error
 		authRetried := false
-		limitStreak := 0                  // 连续撞队列限流的次数（判分段退避）
+		limitStreak := 0
+	switchCount := 0                  // 连续撞队列限流的次数（判分段退避）
 		limitWaited := time.Duration(0)   // 本轮已为限流等掉的时间
 		// 限时福利路由按「本次实际使用的账号」判定：账号池里套餐可能不同。
 		benefit := upstream.IsBenefitModel(acct.UID, model)
@@ -904,7 +905,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 分段退避：轻负载下撞一次限流不值得换号（换号=在华为侧多开一个会话，
 				// 每号只有 3 个并发会话槽），先短退避、保留绑定；连续 4 次或累计等到
 				// 15s 仍未拿到槽位，才认定这个号确实排不上，走下面的换号逻辑。
-				if !stickyLimitEscalated(limitStreak, limitWaited, delay) {
+				// 命中（这条会话上次就在这个号上）时更保守：换号的代价是
+				// 新账号多开一个会话、旧账号的会话还要挂到释放，这正是「越换越满」的来源。
+				streakLimit, waitLimit, switchLimit := 4, 15*time.Second, stickySwitchLimit
+				if stickyState == "hit" {
+					streakLimit, waitLimit, switchLimit = stickyHitStreakLimit, stickyHitWaitLimit, stickyHitSwitchLimit
+				}
+				if !(limitStreak >= streakLimit || limitWaited+delay > waitLimit) {
 					if limitStreak >= 2 {
 						delay = h.cfg.QueueRetryDelay
 					}
@@ -941,11 +948,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 但换号必须配一次短停：两个账号同时被限流时若无等待，会在几秒内来回切 30 次，
 				// 把上游打成 concurrent limit (transient)，请求直接失败。所以只在最初几次
 				// 重试里换号，之后老实按退避等。
-				if retry < 6 {
+				// 换号必须有上限（stickySwitchLimit）：华为「每账号 3 个并发会话」是硬上限，
+				// 全池打满时换号换到的号一样排不上，于是一个请求会在 8 个号之间来回跳
+				// （2026-12-03 实测一次请求 retry=3..8 每跳一次换一个号），既救不了首字，
+				// 又白白在华为侧多开会话、把临时绑定一路撤掉。
+				// 因此：最多换 stickySwitchLimit 次；换到新号后本账号的短退避额度重置
+				// （新账号是新队列，值得再给 3 次机会）；到上限后就老实在这个号上等。
+				if switchCount < switchLimit && retry < 6 {
 					if alt := h.cfg.Pool.PickOtherIdle(acct.Name); alt != nil {
 						if h.cfg.Pool.AcquireLockWait(alt.Name, 5*time.Second) {
-							log.Printf("upstream queue limit: switch account %s -> %s (retry=%d)",
-								acct.Name, alt.Name, retry+1)
+							log.Printf("upstream queue limit: switch account %s -> %s (retry=%d switch=%d/%d)",
+								acct.Name, alt.Name, retry+1, switchCount+1, switchLimit)
 							select {
 							case <-time.After(1500 * time.Millisecond):
 							case <-r.Context().Done():
@@ -953,9 +966,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 								return
 							}
 							acct = alt
+							switchCount++
+							limitStreak = 0
+							limitWaited = 0
 							continue
 						}
 					}
+				}
+				if switchCount >= switchLimit {
+					log.Printf("upstream queue limit: switch budget used (%d), waiting on %s instead",
+						switchCount, acct.Name)
 				}
 				select {
 				case <-time.After(delay):
@@ -1389,6 +1409,22 @@ func queueBackoff(retry int, fallback time.Duration) time.Duration {
 // 只有连续 4 次、或本轮已经等掉 15s 以上还拿不到槽位，才认定这个号确实排不上。
 // 两个阈值都是实测口径：单次限流的等待通常在 2–4s 内回到正常；等到 15s 以上时
 // 首字已经要往 30s 走了，继续等不比换号便宜。
+// stickySwitchLimit 是**单个请求**允许换几个账号。
+//
+// 华为侧每账号只有 3 个并发会话槽，全池打满时换到的号照样排不上队：2026-12-03 实测
+// 一次请求 retry 从 3 一路跳到 8，每跳一次换一个号，用户看到的就是「同一条会话在多个
+// 账号之间来回切」。换两次已经覆盖「原来的号确实坏了/满了」的情况，再换就只是抖动。
+const stickySwitchLimit = 2
+
+// 已绑定会话更该「等」而不是「换」：换号会在新账号上新开一个华为会话，
+// 而旧账号那个会话要等空闲释放，换号本身就在吃「每号 3 个并发会话」的额度。
+// 所以对命中的会话把门槛抬高、把换号次数压到 1 次。
+const (
+	stickyHitStreakLimit = 8
+	stickyHitWaitLimit   = 30 * time.Second
+	stickyHitSwitchLimit = 1
+)
+
 func stickyLimitEscalated(streak int, waited, delay time.Duration) bool {
 	return streak >= 4 || waited+delay > 15*time.Second
 }

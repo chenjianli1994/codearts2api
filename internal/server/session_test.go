@@ -51,7 +51,6 @@ func TestConversationGCRemovesExpiredOnly(t *testing.T) {
 	}
 }
 
-
 // ── S1③ / S2②④（2026-12-03）────────────────────────────────────────
 // 会话亲和的三个结局、临时绑定与分段退避的阈值。
 
@@ -134,5 +133,30 @@ func TestStickyLimitEscalationThresholds(t *testing.T) {
 			t.Errorf("%s: stickyLimitEscalated(%d, %v, %v)=%v want %v",
 				c.name, c.streak, c.waited, c.delay, got, c.want)
 		}
+	}
+}
+
+// 换号预算必须是「个位数里最小的那几个」：华为每号 3 个并发会话，全池打满时换号
+// 换来的号一样排不上，放任换号只会把请求在七八个号之间来回跳（B69 实测）。
+func TestStickySwitchBudgetIsSmall(t *testing.T) {
+	if stickySwitchLimit < 1 {
+		t.Fatalf("stickySwitchLimit = %d，至少要允许换一次号", stickySwitchLimit)
+	}
+	if stickySwitchLimit > 3 {
+		t.Fatalf("stickySwitchLimit = %d，换号超过 3 次只会造成抖动", stickySwitchLimit)
+	}
+}
+
+// 已绑定会话必须比新会话更「耐心」：换号会在新账号上新开一个华为会话，
+// 旧账号那个还要挂到空闲释放，换号本身就在吃「每号 3 个并发会话」的额度。
+func TestStickyHitIsMorePatientThanNew(t *testing.T) {
+	if stickyHitStreakLimit <= 4 {
+		t.Fatalf("命中会话的门槛 %d 不该比新会话（4）更激进", stickyHitStreakLimit)
+	}
+	if stickyHitWaitLimit <= 15*time.Second {
+		t.Fatalf("命中会话的等待上限 %v 不该比新会话（15s）更短", stickyHitWaitLimit)
+	}
+	if stickyHitSwitchLimit >= stickySwitchLimit {
+		t.Fatalf("命中会话的换号预算 %d 必须小于新会话的 %d", stickyHitSwitchLimit, stickySwitchLimit)
 	}
 }
