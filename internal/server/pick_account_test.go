@@ -42,3 +42,29 @@ func TestAccountCanServeOptimisticWhenUnknown(t *testing.T) {
 		t.Error("目录未知应乐观放行")
 	}
 }
+
+// 目录里两个健康账号都支持该模型时，pickByCatalog 必须走 Pool 权重排序，优先选今日积分 plus 的号。
+func TestPickByCatalogPrefersPlusCreditWeight(t *testing.T) {
+	minusUID := "cc010001-" + randHex(8)
+	plusUID := "cc020002-" + randHex(8)
+	p, err := pool.New([]*auth.Auth{
+		{UserID: minusUID, UserName: "minus"},
+		{UserID: plusUID, UserName: "plus"},
+	}, pool.Config{MaxConcurrent: 2}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetCreditWeights(map[string]float64{
+		"cc010001": pool.TierMinusMultiplier,
+		"cc020002": pool.TierPlusMultiplier,
+	}, 1)
+	const model = "catalog-weight-test-model"
+	upstream.SetAccountModels(minusUID, []upstream.ModelInfo{{ID: model}})
+	upstream.SetAccountModels(plusUID, []upstream.ModelInfo{{ID: model}})
+
+	h := NewHandler(Config{Pool: p, Upstream: upstream.New(time.Second)})
+	got := h.pickAccount(map[string]bool{}, model)
+	if got == nil || got.UID != plusUID {
+		t.Fatalf("pickAccount 应优先选 plus 档号 %q，实际得到 %v", plusUID, got)
+	}
+}

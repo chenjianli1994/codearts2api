@@ -100,6 +100,18 @@ func (p *Pool) weightOf(a *Account) float64 {
 	return w * p.creditMultiplier(a.UID)
 }
 
+// IsCreditMinus 报告该账号今日积分是否为负档（倍率 < 1.0，即今日净增 ≤ 0）。
+// 没有快照时按中性（1.0）处理，返回 false。
+func (p *Pool) IsCreditMinus(uid string) bool {
+	return p.creditMultiplier(uid) < creditWeightDefault
+}
+
+// IsCreditPlus 报告该账号今日积分是否为正档（倍率 > 1.0，即今日净增 > 0）。
+// 没有快照时按中性（1.0）处理，返回 false。
+func (p *Pool) IsCreditPlus(uid string) bool {
+	return p.creditMultiplier(uid) > creditWeightDefault
+}
+
 // creditKey 账号 uid → 快照键（前 8 位小写）。与面板 `uid[:8]` 同一口径；
 // 少了这次归一化，大小写或长度不同的 uid 会永远取不到倍率。
 func creditKey(uid string) string {

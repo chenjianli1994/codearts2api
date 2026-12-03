@@ -399,3 +399,195 @@ func TestStickyBorrowSkipsModelDeniedAccount(t *testing.T) {
 		t.Fatalf("主绑定应保持为 %q，got=%q", acctA.Name, got)
 	}
 }
+
+func stickyCreditTestHandler(t *testing.T, endpoint, model string, uids, tokens []string) (*Handler, *pool.Pool) {
+	t.Helper()
+	var auths []*auth.Auth
+	for i := range uids {
+		auths = append(auths, auth.New(uids[i], "user-"+tokens[i], "domain-"+tokens[i], tokens[i],
+			"ak-"+tokens[i], "sk-"+tokens[i], time.Now().Add(time.Hour).Format(time.RFC3339), "", ""))
+		upstream.SetAccountModels(uids[i], []upstream.ModelInfo{{ID: model}})
+	}
+	p, err := pool.New(auths, pool.Config{ErrThreshold: 3, MaxConcurrent: 2}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, acct := range p.Accounts() {
+		acct.Client = upstream.NewWithChatEndpoint(2*time.Second, endpoint)
+	}
+	h := NewHandler(Config{
+		Pool:             p,
+		MaxRotate:        len(tokens) + 1,
+		QueueRetryDelay:  50 * time.Millisecond,
+		QueueMaxAttempts: 5,
+		Session:          SessionConfig{Enabled: true, TTL: time.Minute},
+	})
+	return h, p
+}
+
+// 粘性账号今日积分净增为负（minus）且池里存在有空槽的正档（plus）账号时，应主动迁移到 plus 账号并更新粘性绑定。
+func TestStickyMigratesFromCreditMinusToCreditPlus(t *testing.T) {
+	const model = "credit-migrate-model"
+	var mu sync.Mutex
+	var seenTokens []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenTokens = append(seenTokens, r.Header.Get("X-Security-Token"))
+		mu.Unlock()
+		_, _ = io.WriteString(w, modelAccessTestReply)
+	}))
+	defer backend.Close()
+
+	uidA := "aa010001-" + randHex(8)
+	uidB := "bb020002-" + randHex(8)
+	h, p := stickyCreditTestHandler(t, backend.URL, model, []string{uidA, uidB}, []string{"tok-A", "tok-B"})
+	p.SetCreditWeights(map[string]float64{
+		"aa010001": pool.TierMinusMultiplier,
+		"bb020002": pool.TierPlusMultiplier,
+	}, 1)
+
+	acctA, acctB := p.Accounts()[0], p.Accounts()[1]
+	convID := "22223333444455556666777788889999"
+	h.setStickyAccount(convID, acctA.Name)
+
+	body := `{"model":"` + model + `","stream":false,"messages":[{"role":"user","content":"hi"}]}`
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req1.Header.Set("X-Codearts-Chat-Id", convID)
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	if got := rec1.Header().Get("X-Sticky"); got != "miss" {
+		t.Fatalf("X-Sticky=%q want miss", got)
+	}
+	if got := rec1.Header().Get("X-Sticky-Reset"); got != "credit_minus" {
+		t.Fatalf("X-Sticky-Reset=%q want credit_minus", got)
+	}
+	if got := h.stickyAccount(convID); got != acctB.Name {
+		t.Fatalf("迁移后主绑定应更新为 %q，got=%q", acctB.Name, got)
+	}
+
+	// 第二轮应稳定命中迁移后的 plus 账号
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req2.Header.Set("X-Codearts-Chat-Id", convID)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if got := rec2.Header().Get("X-Sticky"); got != "hit" {
+		t.Fatalf("第二轮 X-Sticky=%q want hit", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenTokens) != 2 || seenTokens[0] != "tok-B" || seenTokens[1] != "tok-B" {
+		t.Fatalf("两轮都应走 tok-B，实际=%v", seenTokens)
+	}
+}
+
+// 全池都是 minus 档（没有可迁的 plus 账号）时，应留在原号保持粘性，不要无意义切号。
+func TestStickyStaysOnCreditMinusWhenNoCreditPlusAvailable(t *testing.T) {
+	const model = "credit-stay-all-minus-model"
+	var mu sync.Mutex
+	var seenTokens []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenTokens = append(seenTokens, r.Header.Get("X-Security-Token"))
+		mu.Unlock()
+		_, _ = io.WriteString(w, modelAccessTestReply)
+	}))
+	defer backend.Close()
+
+	uidA := "aa030003-" + randHex(8)
+	uidB := "bb040004-" + randHex(8)
+	h, p := stickyCreditTestHandler(t, backend.URL, model, []string{uidA, uidB}, []string{"tok-A", "tok-B"})
+	p.SetCreditWeights(map[string]float64{
+		"aa030003": pool.TierMinusMultiplier,
+		"bb040004": pool.TierMinusMultiplier,
+	}, 1)
+
+	acctA := p.Accounts()[0]
+	convID := "33334444555566667777888899990000"
+	h.setStickyAccount(convID, acctA.Name)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"`+model+`","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("X-Codearts-Chat-Id", convID)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Sticky"); got != "hit" {
+		t.Fatalf("X-Sticky=%q want hit", got)
+	}
+	if got := rec.Header().Get("X-Sticky-Reset"); got != "" {
+		t.Fatalf("X-Sticky-Reset=%q want empty", got)
+	}
+	if got := h.stickyAccount(convID); got != acctA.Name {
+		t.Fatalf("主绑定应保持 %q，got=%q", acctA.Name, got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenTokens) != 1 || seenTokens[0] != "tok-A" {
+		t.Fatalf("应留在 tok-A，实际=%v", seenTokens)
+	}
+}
+
+// 虽然有 plus 账号但它的 3 个并发会话槽位已满，也应留在原 minus 号以免迁过去立刻撞 TM.00001041。
+func TestStickyStaysOnCreditMinusWhenCreditPlusSessionsFull(t *testing.T) {
+	const model = "credit-stay-plus-full-model"
+	var mu sync.Mutex
+	var seenTokens []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenTokens = append(seenTokens, r.Header.Get("X-Security-Token"))
+		mu.Unlock()
+		_, _ = io.WriteString(w, modelAccessTestReply)
+	}))
+	defer backend.Close()
+
+	uidA := "aa050005-" + randHex(8)
+	uidB := "bb060006-" + randHex(8)
+	h, p := stickyCreditTestHandler(t, backend.URL, model, []string{uidA, uidB}, []string{"tok-A", "tok-B"})
+	p.SetCreditWeights(map[string]float64{
+		"aa050005": pool.TierMinusMultiplier,
+		"bb060006": pool.TierPlusMultiplier,
+	}, 1)
+
+	acctA, acctB := p.Accounts()[0], p.Accounts()[1]
+	convID := "44445555666677778888999900001111"
+	h.setStickyAccount(convID, acctA.Name)
+	// 把 plus 号 acctB 填满 3 个活跃会话槽
+	h.setStickyAccount("other-sess-1", acctB.Name)
+	h.setStickyAccount("other-sess-2", acctB.Name)
+	h.setStickyAccount("other-sess-3", acctB.Name)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"`+model+`","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("X-Codearts-Chat-Id", convID)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Sticky"); got != "hit" {
+		t.Fatalf("X-Sticky=%q want hit", got)
+	}
+	if got := rec.Header().Get("X-Sticky-Reset"); got != "" {
+		t.Fatalf("X-Sticky-Reset=%q want empty", got)
+	}
+	if got := h.stickyAccount(convID); got != acctA.Name {
+		t.Fatalf("主绑定应保持 %q，got=%q", acctA.Name, got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenTokens) != 1 || seenTokens[0] != "tok-A" {
+		t.Fatalf("应留在 tok-A，实际=%v", seenTokens)
+	}
+}

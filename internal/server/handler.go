@@ -637,28 +637,61 @@ func (h *Handler) pickAccount(tried map[string]bool, model string) *pool.Account
 	return h.cfg.Pool.PickExcluding(tried)
 }
 
-// pickByCatalog 在已发现目录的健康账号里挑第一个能服务该模型的。
+// pickByCatalog 在已发现目录的健康账号里按「会话槽 > 并发负载/权重 > 最久未用」挑出能服务该模型的账号。
 func (h *Handler) pickByCatalog(tried map[string]bool, wantLower string) *pool.Account {
-	// 两遍扫：先只在「华为会话槽没满」的号里挑，挑不到才放宽到全部。
-	// 目录里通常有好几个号能服务同一个模型，第一遍就能挑到；放宽那遍是为了
-	// 「全都满槽」时仍然有号可用 —— 排队总比直接 503 好。
-	for pass := 0; pass < 2; pass++ {
-		for _, acct := range h.cfg.Pool.Accounts() {
-			if acct == nil || tried[acct.Name] || !h.cfg.Pool.Healthy(acct.Name) {
-				continue
-			}
-			if pass == 0 && !h.cfg.Pool.SessionsFree(acct.Name) {
-				continue
-			}
-			if models, known := upstream.AccountModels(acct.UID); known && catalogHas(models, wantLower) {
-				if st, _ := modelAvailability(acct.UID, wantLower); st == availUnusable {
-					continue // 该账号实测调不通这个模型，别选它
-				}
-				return acct
-			}
+	exclude := make(map[string]bool, len(tried))
+	for name, skip := range tried {
+		if skip {
+			exclude[name] = true
 		}
 	}
-	return nil
+	eligible := 0
+	for _, acct := range h.cfg.Pool.Accounts() {
+		if acct == nil || exclude[acct.Name] {
+			continue
+		}
+		models, known := upstream.AccountModels(acct.UID)
+		if !known || !catalogHas(models, wantLower) {
+			exclude[acct.Name] = true
+			continue
+		}
+		if st, _ := modelAvailability(acct.UID, wantLower); st == availUnusable {
+			exclude[acct.Name] = true // 该账号实测调不通这个模型，别选它
+			continue
+		}
+		eligible++
+	}
+	if eligible == 0 {
+		return nil
+	}
+	return h.cfg.Pool.PickExcluding(exclude)
+}
+
+// pickCreditPlusReplacement 为当前处于今日积分负档（minus）的粘性会话寻找一个
+// 「健康、能服务当前模型、华为会话槽未满且今日积分为正（plus）」的替代账号；
+// 找不到则返回 nil（留在原号保持粘性，避免退化到另一个同样亏积分的号）。
+func (h *Handler) pickCreditPlusReplacement(origName string, tried map[string]bool, model string) *pool.Account {
+	h.feedSessionCounts()
+	exclude := make(map[string]bool, len(tried)+1)
+	for name, skip := range tried {
+		if skip {
+			exclude[name] = true
+		}
+	}
+	exclude[origName] = true
+	for _, acct := range h.cfg.Pool.Accounts() {
+		if acct == nil || exclude[acct.Name] {
+			continue
+		}
+		if !h.cfg.Pool.IsCreditPlus(acct.UID) || !h.cfg.Pool.SessionsFree(acct.Name) {
+			exclude[acct.Name] = true
+		}
+	}
+	cand := h.pickAccount(exclude, model)
+	if cand == nil || !h.cfg.Pool.IsCreditPlus(cand.UID) || !h.cfg.Pool.SessionsFree(cand.Name) {
+		return nil
+	}
+	return cand
 }
 
 // discoverMissingCatalogs 为「目录未知或已过期」的健康账号补一次模型发现。
@@ -812,13 +845,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		var acct *pool.Account
 		if stickyAcct != "" {
-			// 续接会话：锁定原账号（若仍健康）。
+			// 续接会话：锁定原账号（若仍健康）；但如果原账号今日积分已落入负档（minus），
+			// 且池里还有健康、有会话空槽的正档（plus）账号，优先迁移过去。
 			acct = h.cfg.Pool.Get(stickyAcct)
 			if acct == nil || !h.cfg.Pool.Healthy(stickyAcct) {
 				stickyAcct = ""
 				stickyState = "miss"
 				stickyReset = "unhealthy"
 				acct = h.pickAccount(tried, model)
+			} else if h.cfg.Pool.IsCreditMinus(acct.UID) {
+				if alt := h.pickCreditPlusReplacement(acct.Name, tried, model); alt != nil {
+					log.Printf("sticky credit_minus migrate: %s -> %s", acct.Name, alt.Name)
+					stickyAcct = ""
+					stickyState = "miss"
+					stickyReset = "credit_minus"
+					acct = alt
+				} else {
+					tried[acct.Name] = true
+				}
 			} else {
 				tried[acct.Name] = true
 			}

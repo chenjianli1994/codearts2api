@@ -262,3 +262,21 @@ func TestWatchCreditWeightsReloads(t *testing.T) {
 		t.Fatalf("重载后倍率=%v want 0.5", got)
 	}
 }
+
+func TestIsCreditPlusAndMinus(t *testing.T) {
+	p := newWeightTestPool(t)
+	p.SetCreditWeights(map[string]float64{
+		"01a2000a": TierPlusMultiplier,
+		"01a2000b": TierMinusMultiplier,
+	}, 1)
+
+	if !p.IsCreditPlus("01a2000a-full") || p.IsCreditMinus("01a2000a-full") {
+		t.Fatalf("plus 档账号应仅判定为 IsCreditPlus=true")
+	}
+	if !p.IsCreditMinus("01a2000b-full") || p.IsCreditPlus("01a2000b-full") {
+		t.Fatalf("minus 档账号应仅判定为 IsCreditMinus=true")
+	}
+	if p.IsCreditPlus("01a2000c-missing") || p.IsCreditMinus("01a2000c-missing") {
+		t.Fatalf("无快照的中性账号不应判为 plus 或 minus")
+	}
+}
