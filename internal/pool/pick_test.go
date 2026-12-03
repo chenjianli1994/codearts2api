@@ -52,3 +52,19 @@ func TestPickOtherIdleSkipsExcludedAndFull(t *testing.T) {
 		t.Fatalf("must not return excluded account")
 	}
 }
+
+// PickOtherIdleExcluding 要同时跳过 exclude 里的全部账号（当前账号 + 已知模型不可用的账号）。
+func TestPickOtherIdleExcludingSkipsMultiple(t *testing.T) {
+	a := &Account{Name: "a", maxConcurrent: 2}
+	b := &Account{Name: "b", maxConcurrent: 2}
+	c := &Account{Name: "c", maxConcurrent: 2}
+	p := &Pool{accounts: []*Account{a, b, c}}
+
+	got := p.PickOtherIdleExcluding(map[string]bool{"a": true, "b": true})
+	if got == nil || got.Name != "c" {
+		t.Fatalf("want c, got %v", got)
+	}
+	if got := p.PickOtherIdleExcluding(map[string]bool{"a": true, "b": true, "c": true}); got != nil {
+		t.Fatalf("want nil when all excluded, got %v", got)
+	}
+}

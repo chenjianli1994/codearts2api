@@ -1,10 +1,18 @@
 package server
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"codearts2api/internal/auth"
+	"codearts2api/internal/pool"
+	"codearts2api/internal/upstream"
 )
 
 // B45：会话粘性的开关与 TTL。开关关闭时不记录也不读取；过期后自动解绑。
@@ -218,4 +226,176 @@ func TestSessionCountsByAccountEmptyWithoutBindings(t *testing.T) {
 func TestFeedSessionCountsWithoutPoolIsNoop(t *testing.T) {
 	h := &Handler{cfg: Config{}, convAcct: map[string]convPin{"a": {acct: "x", at: time.Now()}}}
 	h.feedSessionCounts()
+}
+
+func stickyTestHandler(t *testing.T, endpoint string, tokens ...string) (*Handler, *pool.Pool) {
+	t.Helper()
+	var auths []*auth.Auth
+	prefix := strings.ReplaceAll(t.Name(), "/", "_") + "-" + randHex(8)
+	for i, tok := range tokens {
+		uid := prefix + "-" + string(rune('a'+i))
+		auths = append(auths, auth.New(uid, "user-"+tok, "domain-"+tok, tok, "ak-"+tok, "sk-"+tok,
+			time.Now().Add(time.Hour).Format(time.RFC3339), "", ""))
+	}
+	p, err := pool.New(auths, pool.Config{ErrThreshold: 3, MaxConcurrent: 2}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, acct := range p.Accounts() {
+		acct.Client = upstream.NewWithChatEndpoint(2*time.Second, endpoint)
+	}
+	h := NewHandler(Config{
+		Pool:             p,
+		MaxRotate:        len(tokens) + 1,
+		QueueRetryDelay:  50 * time.Millisecond,
+		QueueMaxAttempts: 10,
+		Session:          SessionConfig{Enabled: true, TTL: time.Minute},
+	})
+	return h, p
+}
+
+// 借号行为测试：命中账号撞 TM.00001041 时必须真正用新账号凭证发请求，并保留原账号为主绑定。
+func TestStickyBorrowUsesNewCredentialsAndPreservesBinding(t *testing.T) {
+	var mu sync.Mutex
+	var seenTokens []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Header.Get("X-Security-Token")
+		mu.Lock()
+		seenTokens = append(seenTokens, tok)
+		mu.Unlock()
+		if tok == "tok-A" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error_code":"TM.00001041","error_msg":"并发会话数已达上限(3个)"}`)
+			return
+		}
+		_, _ = io.WriteString(w, modelAccessTestReply)
+	}))
+	defer backend.Close()
+
+	h, p := stickyTestHandler(t, backend.URL, "tok-A", "tok-B")
+	acctA := p.Accounts()[0]
+	convID := "0123456789abcdef0123456789abcdef"
+	h.setStickyAccount(convID, acctA.Name)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"GLM-5.2","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("X-Codearts-Chat-Id", convID)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenTokens) == 0 || seenTokens[len(seenTokens)-1] != "tok-B" {
+		t.Fatalf("换号后应使用 tok-B 凭证，实际请求序列=%v", seenTokens)
+	}
+	if got := rec.Header().Get("X-Sticky"); got != "hit" {
+		t.Fatalf("X-Sticky=%q want hit", got)
+	}
+	if got := rec.Header().Get("X-Sticky-Reset"); got != "queue_limit" {
+		t.Fatalf("X-Sticky-Reset=%q want queue_limit", got)
+	}
+	if got := h.stickyAccount(convID); got != acctA.Name {
+		t.Fatalf("借用不得覆盖主绑定：got=%q want=%q", got, acctA.Name)
+	}
+}
+
+// 全池无可用空闲号可借时，留在原号等释放并成功回包：必须刷新原号绑定 TTL，且不得误报 queue_limit。
+func TestStickyHitWithoutIdleAltKeepsPrimaryAndRefreshesTTL(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n <= 2 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error_code":"TM.00001041","error_msg":"并发会话数已达上限(3个)"}`)
+			return
+		}
+		_, _ = io.WriteString(w, modelAccessTestReply)
+	}))
+	defer backend.Close()
+
+	h, p := stickyTestHandler(t, backend.URL, "tok-A")
+	acctA := p.Accounts()[0]
+	convID := "fedcba9876543210fedcba9876543210"
+	oldAt := time.Now().Add(-30 * time.Second)
+	h.convMu.Lock()
+	h.convAcct[convID] = convPin{acct: acctA.Name, at: oldAt}
+	h.convMu.Unlock()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"GLM-5.2","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("X-Codearts-Chat-Id", convID)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Sticky"); got != "hit" {
+		t.Fatalf("X-Sticky=%q want hit", got)
+	}
+	if got := rec.Header().Get("X-Sticky-Reset"); got != "" {
+		t.Fatalf("未真正换号不应写 X-Sticky-Reset，got=%q", got)
+	}
+	h.convMu.Lock()
+	newAt := h.convAcct[convID].at
+	h.convMu.Unlock()
+	if !newAt.After(oldAt) {
+		t.Fatalf("留在原号成功应刷新主绑定时间：old=%v new=%v", oldAt, newAt)
+	}
+}
+
+// 借号选号时必须跳过已知 model_denied 的账号，不能借到不支持该模型的号再破坏主绑定。
+func TestStickyBorrowSkipsModelDeniedAccount(t *testing.T) {
+	const testModel = "Denied-Borrow-Test-Model"
+	var mu sync.Mutex
+	var seenTokens []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Header.Get("X-Security-Token")
+		mu.Lock()
+		seenTokens = append(seenTokens, tok)
+		mu.Unlock()
+		if tok == "tok-A" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error_code":"TM.00001041","error_msg":"并发会话数已达上限(3个)"}`)
+			return
+		}
+		_, _ = io.WriteString(w, modelAccessTestReply)
+	}))
+	defer backend.Close()
+
+	h, p := stickyTestHandler(t, backend.URL, "tok-A", "tok-B", "tok-C")
+	acctA, acctB := p.Accounts()[0], p.Accounts()[1]
+	markUnusable(acctB.UID, testModel, modelAccessDeniedReason)
+	convID := "11112222333344445555666677778888"
+	h.setStickyAccount(convID, acctA.Name)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"`+testModel+`","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("X-Codearts-Chat-Id", convID)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, tok := range seenTokens {
+		if tok == "tok-B" {
+			t.Fatalf("借号不应选中已标 model_denied 的 tok-B，实际请求=%v", seenTokens)
+		}
+	}
+	if len(seenTokens) == 0 || seenTokens[len(seenTokens)-1] != "tok-C" {
+		t.Fatalf("应借用 tok-C，实际请求=%v", seenTokens)
+	}
+	if got := h.stickyAccount(convID); got != acctA.Name {
+		t.Fatalf("主绑定应保持为 %q，got=%q", acctA.Name, got)
+	}
 }

@@ -882,6 +882,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 等待期间释放并发锁，让排队的请求也能尝试（避免死锁式串行等待）。
 		var rc io.ReadCloser
 		var serr error
+		origAcctName := acct.Name
 		authRetried := false
 		limitStreak := 0
 		// borrowed = 这次响应是从别的号借来的（原号在忙）。借来的号不能被写成主绑定。
@@ -952,16 +953,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					continue
 				}
-				// 到这里才换号。命中会话走「快响应借用」：这一轮借用别的空闲号立刻返回，
-				// 但**不动主绑定**（不写 storeChat、不清 stickyAcct），下一轮仍优先回原号。
-				// 换号不产生容量 —— 华为是「每号 3 个并发会话」硬上限，借用只是把这一轮
-				// 挪到还有槽位的号上；Bug 1 修好之后，借用才是真换了凭证、真走新号。
-				if wasStickyHit {
-					borrowed = true
-					if stickyReset == "" {
-						stickyReset = "queue_limit"
-					}
-				} else {
+				// 到这里才准备换号。命中会话走「快响应借用」：只有在真正借到空闲号并完成切换时，
+				// 才标 borrowed=true 与 stickyReset="queue_limit"；若无号可借留在原号成功，
+				// 仍算正常命中（刷新主绑定 TTL，不误报 queue_limit）。
+				if !wasStickyHit {
 					if stickyState == "hit" || stickyState == "new" {
 						stickyState = "miss"
 						if stickyReset == "" {
@@ -990,7 +985,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// （新账号是新队列，值得再给 3 次机会）；到上限后就老实在这个号上等。
 				if switchCount < switchLimit && retry < 6 {
 					h.feedSessionCounts()
-					if alt := h.cfg.Pool.PickOtherIdle(acct.Name); alt != nil {
+					exclude := make(map[string]bool, len(tried)+1)
+					for name := range tried {
+						exclude[name] = true
+					}
+					exclude[acct.Name] = true
+					if alt := h.cfg.Pool.PickOtherIdleExcluding(exclude); alt != nil {
 						if h.cfg.Pool.AcquireLockWait(alt.Name, 5*time.Second) {
 							log.Printf("upstream queue limit: switch account %s -> %s (retry=%d switch=%d/%d)",
 								acct.Name, alt.Name, retry+1, switchCount+1, switchLimit)
@@ -1008,9 +1008,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 									alt.Name, ok, verr, acct.Name)
 							} else {
 								acct = alt
+								tried[acct.Name] = true
 								// 换号必须重算签名凭证与福利档位：华为按 AK/SK 归属的账号记账，
 								// 复用旧凭证等于「换号没换凭证」（2026-12-03 实测）。
 								applyAccount(acct)
+								noteTraffic(acct.UID)
+								if wasStickyHit {
+									borrowed = acct.Name != origAcctName
+									if borrowed && stickyReset == "" {
+										stickyReset = "queue_limit"
+									}
+								}
 								authRetried = false
 								switchCount++
 								limitStreak = 0
@@ -1466,9 +1474,8 @@ func queueBackoff(retry int, fallback time.Duration) time.Duration {
 // 账号之间来回切」。换两次已经覆盖「原来的号确实坏了/满了」的情况，再换就只是抖动。
 const stickySwitchLimit = 2
 
-// 已绑定会话更该「等」而不是「换」：换号会在新账号上新开一个华为会话，
-// 而旧账号那个会话要等空闲释放，换号本身就在吃「每号 3 个并发会话」的额度。
-// 所以对命中的会话把门槛抬高、把换号次数压到 1 次。
+// 已绑定会话走「快响应借用」：短等 2 次（≤4s）仍撞限流就临时借用 1 次空闲号，
+// 借用只用新号发这一轮、不改写主绑定（storeChat 跳过），避免客户端卡死 30–60s。
 const (
 	stickyHitStreakLimit = 2
 	stickyHitWaitLimit   = 4 * time.Second

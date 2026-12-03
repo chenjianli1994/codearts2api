@@ -571,6 +571,15 @@ func (p *Pool) AcquireLock(name string) bool {
 // 用途：某个账号被上游排队限流时，立刻换到另一个空闲账号，而不是在同一个
 // 账号上等它释放。
 func (p *Pool) PickOtherIdle(exclude string) *Account {
+	if exclude == "" {
+		return p.PickOtherIdleExcluding(nil)
+	}
+	return p.PickOtherIdleExcluding(map[string]bool{exclude: true})
+}
+
+// PickOtherIdleExcluding 找「不在 exclude 中、健康且还有空闲槽位」的账号，按
+// 「占用 / 权重」比挑最小的；没有则返回 nil。
+func (p *Pool) PickOtherIdleExcluding(exclude map[string]bool) *Account {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
@@ -579,7 +588,7 @@ func (p *Pool) PickOtherIdle(exclude string) *Account {
 	bestLoad := math.MaxFloat64
 	var bestRelease time.Time
 	for _, a := range p.accounts {
-		if a.Name == exclude {
+		if exclude != nil && exclude[a.Name] {
 			continue
 		}
 		a.mu.Lock()
