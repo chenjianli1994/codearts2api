@@ -50,3 +50,89 @@ func TestConversationGCRemovesExpiredOnly(t *testing.T) {
 		t.Fatal("未过期记录不能删")
 	}
 }
+
+
+// ── S1③ / S2②④（2026-12-03）────────────────────────────────────────
+// 会话亲和的三个结局、临时绑定与分段退避的阈值。
+
+// stickyAccountEx 必须能区分「命中 / 过期 / 没有」：X-Sticky 与 X-Sticky-Reset
+// 就靠这个区分来告诉面板「这次为什么没续上」。
+func TestStickyAccountExReportsHitTTLAndMiss(t *testing.T) {
+	h := &Handler{cfg: Config{Session: SessionConfig{Enabled: true, TTL: 60 * time.Millisecond}},
+		convAcct: map[string]convPin{}}
+
+	if acct, why := h.stickyAccountEx("nope"); acct != "" || why != "miss" {
+		t.Fatalf("没有绑定时应 miss，got acct=%q why=%q", acct, why)
+	}
+
+	h.setStickyAccount("conv-1", "acct-a")
+	if acct, why := h.stickyAccountEx("conv-1"); acct != "acct-a" || why != "hit" {
+		t.Fatalf("有未过期绑定时应 hit，got acct=%q why=%q", acct, why)
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	if acct, why := h.stickyAccountEx("conv-1"); acct != "" || why != "ttl" {
+		t.Fatalf("过期应报 ttl，got acct=%q why=%q", acct, why)
+	}
+	if _, ok := h.convAcct["conv-1"]; ok {
+		t.Fatal("过期绑定应顺手清掉")
+	}
+}
+
+// 临时绑定：不覆盖已有有效绑定；换号时只撤自己那条；转正之后不再被撤。
+func TestStickyProvisionalLifecycle(t *testing.T) {
+	h := &Handler{cfg: Config{Session: SessionConfig{Enabled: true, TTL: time.Minute}},
+		convAcct: map[string]convPin{}}
+
+	if !h.setStickyProvisional("c1", "acct-a") {
+		t.Fatal("首次应落下临时绑定")
+	}
+	if h.convAcct["c1"].provisional != true {
+		t.Fatal("落下的绑定应带 provisional=true")
+	}
+	if h.setStickyProvisional("c1", "acct-b") {
+		t.Fatal("已有有效绑定时不应再落临时绑定")
+	}
+
+	// 换了别的号：撤销不能误删这条绑定。
+	h.forgetStickyIfProvisional("c1", "acct-b")
+	if _, ok := h.convAcct["c1"]; !ok {
+		t.Fatal("撤销别的号的绑定不该删掉现有绑定")
+	}
+	// 真的换号：撤掉。
+	h.forgetStickyIfProvisional("c1", "acct-a")
+	if _, ok := h.convAcct["c1"]; ok {
+		t.Fatal("临时绑定应在换号时撤销")
+	}
+
+	// 转正后（成功回包写的是 provisional=false）不再被撤。
+	h.convAcct["c2"] = convPin{acct: "acct-c", at: time.Now()}
+	h.forgetStickyIfProvisional("c2", "acct-c")
+	if _, ok := h.convAcct["c2"]; !ok {
+		t.Fatal("已转正的绑定不能因为一次换号被抹掉")
+	}
+}
+
+// 分段退避阈值：连续 4 次、或累计等到 15s 以上才升级成换号。
+func TestStickyLimitEscalationThresholds(t *testing.T) {
+	cases := []struct {
+		name   string
+		streak int
+		waited time.Duration
+		delay  time.Duration
+		want   bool
+	}{
+		{"首次撞限流保留绑定", 1, 0, 2 * time.Second, false},
+		{"第二次仍保留", 2, 2 * time.Second, 10 * time.Second, false},
+		{"第三次仍保留", 3, 12 * time.Second, 10 * time.Second, true}, // 12+10>15
+		{"刚好 15s 不升级", 3, 5 * time.Second, 10 * time.Second, false},
+		{"连续 4 次必须换号", 4, 0, 2 * time.Second, true},
+		{"累计超过 15s 换号", 2, 14 * time.Second, 2 * time.Second, true},
+	}
+	for _, c := range cases {
+		if got := stickyLimitEscalated(c.streak, c.waited, c.delay); got != c.want {
+			t.Errorf("%s: stickyLimitEscalated(%d, %v, %v)=%v want %v",
+				c.name, c.streak, c.waited, c.delay, got, c.want)
+		}
+	}
+}

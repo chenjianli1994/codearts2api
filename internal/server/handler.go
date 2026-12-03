@@ -743,9 +743,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 为整条 Agent 工具链固定 CodeArts 内置 chat_id 与账号亲和。V2 接口
 	// 不保留语义上下文，所以每轮仍重放完整 OpenAI 历史。
 	explicitChat := validChatID(req.ConversationID)
+	// stickyState 记本轮亲和的结局，用它回 X-Sticky：
+	//   hit = 命中已有绑定；new = 本轮新建（临时）绑定；miss = 没有可用绑定。
+	// stickyReset 记绑定被丢掉的原因，只在真正清绑定时写。
+	stickyState := "miss"
+	stickyReset := ""
 	stickyAcct := ""
 	if explicitChat {
-		stickyAcct = h.stickyAccount(req.ConversationID)
+		var why string
+		stickyAcct, why = h.stickyAccountEx(req.ConversationID)
+		switch why {
+		case "hit":
+			stickyState = "hit"
+		case "ttl":
+			stickyReset = "ttl"
+		}
 	}
 	msgs := buildUpstreamMessages(req, toolsOn)
 
@@ -764,7 +776,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if tried[stickyAcct] {
+		// 绑定号已被判定「这个模型不可用」：留着只会每次都先失败一次再换号。
 		stickyAcct = ""
+		stickyState = "miss"
+		stickyReset = "model_denied"
 	}
 	var lastErr error
 	var modelAccessErr error
@@ -775,6 +790,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			acct = h.cfg.Pool.Get(stickyAcct)
 			if acct == nil || !h.cfg.Pool.Healthy(stickyAcct) {
 				stickyAcct = ""
+				stickyState = "miss"
+				stickyReset = "unhealthy"
 				acct = h.cfg.Pool.PickExcluding(tried)
 			} else {
 				tried[acct.Name] = true
@@ -787,6 +804,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[acct.Name] = true
+		
+		// 先落一条临时绑定：同一个会话在首次请求失败/换号重试时也留在同一个号上，
+		// 不必等成功回包才记（以前只有 storeChat 里写，首个请求失败就等于没绑过）。
+		// 成功时由 storeChat 转正，换号或失败时用 forgetStickyIfProvisional 撤销。
+		if explicitChat && stickyAcct == "" && h.setStickyProvisional(req.ConversationID, acct.Name) {
+			stickyState = "new"
+		}
 
 		// 阻塞等待并发槽位（上游单账号并发会话释放慢，串行最稳）。
 		// 超时 180s 排队（5 个请求 × ~30s 上限），避免高并发立即失败跳号。
@@ -838,6 +862,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var rc io.ReadCloser
 		var serr error
 		authRetried := false
+		limitStreak := 0                  // 连续撞队列限流的次数（判分段退避）
+		limitWaited := time.Duration(0)   // 本轮已为限流等掉的时间
 		// 限时福利路由按「本次实际使用的账号」判定：账号池里套餐可能不同。
 		benefit := upstream.IsBenefitModel(acct.UID, model)
 		noteTraffic(acct.UID) // 有真实流量：本轮探测整体避让
@@ -874,6 +900,37 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					ae.Code, ae.Status, truncateMsg(ae.Message, 200))
 				// 释放锁让其他请求有机会，等待后重新获取
 				h.cfg.Pool.ReleaseLock(acct.Name)
+				limitStreak++
+				// 分段退避：轻负载下撞一次限流不值得换号（换号=在华为侧多开一个会话，
+				// 每号只有 3 个并发会话槽），先短退避、保留绑定；连续 4 次或累计等到
+				// 15s 仍未拿到槽位，才认定这个号确实排不上，走下面的换号逻辑。
+				if !stickyLimitEscalated(limitStreak, limitWaited, delay) {
+					if limitStreak >= 2 {
+						delay = h.cfg.QueueRetryDelay
+					}
+					log.Printf("upstream queue limit streak=%d account=%s, keep sticky, waiting %s (code=%d http=%d msg=%s)",
+						limitStreak, acct.Name, delay, ae.Code, ae.Status, truncateMsg(ae.Message, 200))
+					limitWaited += delay
+					select {
+					case <-time.After(delay):
+					case <-r.Context().Done():
+						writeOpenAIError(w, http.StatusServiceUnavailable, "client_cancelled", "client disconnected")
+						return
+					}
+					if !h.cfg.Pool.AcquireLockWait(acct.Name, 30*time.Second) {
+						lastErr = errors.New("concurrent limit: could not reacquire lock after wait")
+						break
+					}
+					continue
+				}
+				// 到这里才换号：清本轮绑定（下一轮重新挑），并撤掉临时绑定。
+				if stickyState == "hit" || stickyState == "new" {
+					stickyState = "miss"
+					if stickyReset == "" {
+						stickyReset = "queue_limit"
+					}
+				}
+				h.forgetStickyIfProvisional(req.ConversationID, acct.Name)
 				// 队列限流是按上游 chat_id 排的：同一条会话被拒后重试仍排在同一条队列，
 				// 实测能一路等到 50s+；同一时刻新会话却能立刻拿到槽位。因此重试前换一条新会话
 				// （客户端显式指定 chat_id 时不改），并解除账号黏性，让选号可以换号。
@@ -936,9 +993,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if modelDenied {
 				modelAccessErr = serr
 				stickyAcct = ""
+				stickyState = "miss"
+				stickyReset = "model_denied"
+				h.forgetStickyIfProvisional(req.ConversationID, acct.Name)
 				continue
 			}
 			lastErr = serr
+			h.forgetStickyIfProvisional(req.ConversationID, acct.Name)
 			if readCompletion {
 				h.cfg.Pool.Cooldown(acct.Name, pool.CoolErr, h.cfg.ErrCooldown, serr.Error())
 				continue
@@ -954,6 +1015,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		noteTraffic(acct.UID)
 
 		w.Header().Set("X-Codearts-Chat-Id", chatID)
+		// 把亲和的结局回给面板，落进 request_logs —— 否则「为什么换号了」只能靠
+		// 数上游日志的行（2026-12-01 排查 7 个号几分钟内都被调用就是这么查的）。
+		w.Header().Set("X-Sticky", stickyState)
+		if stickyReset != "" {
+			w.Header().Set("X-Sticky-Reset", stickyReset)
+		}
 
 		storeChat := func() {
 			// 仅缓存显式会话，便于同 conversation_id 续聊；不把一次性测连写进账号默认会话。
@@ -965,6 +1032,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 这里已经持有 convMu：写粘性记录必须直接写字段，不能再调 setStickyAccount
 			// （它内部会 Lock 同一个 Mutex —— 那会自死锁：请求拿到上游响应后永久挂住）。
 			if h.cfg.Session.Enabled && req.ConversationID != "" {
+				// 转正：成功回包后这条绑定才算定下来（provisional=false）。
 				h.convAcct[req.ConversationID] = convPin{acct: acct.Name, at: time.Now()}
 			}
 			h.convMu.Unlock()
@@ -1045,6 +1113,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusNotFound, "model_not_available",
 			"model "+model+" is not available: "+truncateMsg(modelAccessErr.Error(), 200))
 		return
+	}
+	// 失败也要告诉面板这一轮的亲和结局（否则只有成功请求才看得见）。
+	w.Header().Set("X-Sticky", stickyState)
+	if stickyReset != "" {
+		w.Header().Set("X-Sticky-Reset", stickyReset)
 	}
 	msg := "all accounts unavailable (disabled/cooldown)"
 	if lastErr != nil {
@@ -1307,6 +1380,19 @@ func queueBackoff(retry int, fallback time.Duration) time.Duration {
 }
 
 
+// stickyLimitEscalated 判断「撞队列限流」要不要升级成换号。
+//
+// 轻负载下一次限流通常只是赶上了会话释放的滞后窗口（华为侧 10–20s），同号短退避
+// 就能拿到槽位；此时换号反而更贵：换个号等于在华为侧多开一个会话，而每个号只有
+// 3 个并发会话槽，多开会更快撞 TM.00001041。
+//
+// 只有连续 4 次、或本轮已经等掉 15s 以上还拿不到槽位，才认定这个号确实排不上。
+// 两个阈值都是实测口径：单次限流的等待通常在 2–4s 内回到正常；等到 15s 以上时
+// 首字已经要往 30s 走了，继续等不比换号便宜。
+func stickyLimitEscalated(streak int, waited, delay time.Duration) bool {
+	return streak >= 4 || waited+delay > 15*time.Second
+}
+
 func isQueueLimitError(err *upstream.ApiError) bool {
 	if err == nil {
 		return false
@@ -1400,9 +1486,16 @@ type SessionConfig struct {
 }
 
 // convPin 一条会话绑定：账号名 + 最后活动时间（判 TTL 用）。
+// provisional 表示这条绑定只是「本轮先这么走」的临时决定：请求还没成功，
+// 一旦换号或失败就会被撤掉；成功回包（storeChat）时转正。
+//
+// 为什么要临时绑定：以前只有成功回包才写绑定，于是首个请求撞限流/超时的那次
+// 交互完全不受粘性保护，同一个会话的前两轮可能分别落到两个号上（各占一个华为
+// 并发会话槽）。
 type convPin struct {
-	acct string
-	at   time.Time
+	acct        string
+	at          time.Time
+	provisional bool
 }
 
 // stickyAccount 读取会话绑定；开关关闭、记录过期或不存在都返回空串。
@@ -1436,6 +1529,53 @@ func (h *Handler) setStickyAccount(convID, acct string) {
 func (h *Handler) forgetSticky(convID string) {
 	h.convMu.Lock()
 	delete(h.convAcct, convID)
+	h.convMu.Unlock()
+}
+
+// stickyAccountEx 读会话绑定，同时返回结局供 X-Sticky / X-Sticky-Reset 用：
+//   "hit"  命中未过期的绑定；"ttl"  有绑定但已过期（顺手清掉）；"miss" 没有绑定。
+func (h *Handler) stickyAccountEx(convID string) (string, string) {
+	if convID == "" || !h.cfg.Session.Enabled {
+		return "", "miss"
+	}
+	h.convMu.Lock()
+	pin, ok := h.convAcct[convID]
+	h.convMu.Unlock()
+	if !ok || pin.acct == "" {
+		return "", "miss"
+	}
+	if ttl := h.sessionTTL(); ttl > 0 && time.Since(pin.at) > ttl {
+		h.forgetSticky(convID)
+		return "", "ttl"
+	}
+	return pin.acct, "hit"
+}
+
+// setStickyProvisional 在没有有效绑定时先落一条临时绑定；已有绑定则不动。
+// 返回 true 表示这次是新落的（调用方据此把 X-Sticky 记成 new）。
+func (h *Handler) setStickyProvisional(convID, acct string) bool {
+	if convID == "" || acct == "" || !h.cfg.Session.Enabled {
+		return false
+	}
+	h.convMu.Lock()
+	defer h.convMu.Unlock()
+	if pin, ok := h.convAcct[convID]; ok && pin.acct != "" && time.Since(pin.at) <= h.sessionTTL() {
+		return false
+	}
+	h.convAcct[convID] = convPin{acct: acct, at: time.Now(), provisional: true}
+	return true
+}
+
+// forgetStickyIfProvisional 只撤临时绑定：已转正的绑定不因为某次换号被抹掉
+// （否则成功过一次的会话又会被打散）。
+func (h *Handler) forgetStickyIfProvisional(convID, acct string) {
+	if convID == "" {
+		return
+	}
+	h.convMu.Lock()
+	if pin, ok := h.convAcct[convID]; ok && pin.provisional && pin.acct == acct {
+		delete(h.convAcct, convID)
+	}
 	h.convMu.Unlock()
 }
 
