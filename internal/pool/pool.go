@@ -77,6 +77,12 @@ type Pool struct {
 	creditMu        sync.RWMutex
 	creditByUID     map[string]float64
 	creditUpdatedAt int64
+
+	// 每账号「当前绑定的华为会话数」。只有 handler 看得见 convAcct，
+	// 所以由它每次选号前喂进来，见 sessions.go。
+	sessMu      sync.RWMutex
+	sessCount   map[string]int
+	maxSessions int
 }
 
 // New 构建池。
@@ -104,7 +110,7 @@ func New(auths []*auth.Auth, cfg Config, stateFile string) (*Pool, error) {
 	if cfg.LoginConfig.ClientID == "" {
 		cfg.LoginConfig = upstream.DefaultLoginConfig()
 	}
-	p := &Pool{cfg: cfg, state: stateFile}
+	p := &Pool{cfg: cfg, state: stateFile, maxSessions: defaultMaxSessions}
 	for _, a := range auths {
 		acct := &Account{
 			Name:              a.UserID,
@@ -323,8 +329,13 @@ func (p *Pool) PickExcluding(tried map[string]bool) *Account {
 	now := time.Now()
 	var best *Account
 	bestFree := false
+	bestSessFree := false
 	bestLoad := math.MaxFloat64
 	var bestRelease time.Time
+	// take 把当前账号记为最优候选；比较顺序集中在这一处，避免四个分支各写一遍。
+	take := func(a *Account, free, sessFree bool, load float64, release time.Time) {
+		best, bestFree, bestSessFree, bestLoad, bestRelease = a, free, sessFree, load, release
+	}
 	for _, a := range p.accounts {
 		if tried != nil && tried[a.Name] {
 			continue
@@ -348,22 +359,32 @@ func (p *Pool) PickExcluding(tried map[string]bool) *Account {
 		// 权重在每一层占用上都起作用，而全为 1 时它退化成 active 比较 ——
 		// 与加权重之前的行为逐字一致。
 		load := float64(active+1) / weight
+		sessFree := p.sessionsFree(a.Name)
+		// 优先级从高到低：①华为会话槽没满 ②本地有空槽 ③负载低 ④释放得早。
+		// 会话槽排在本地并发之前是必须的：撞满会话槽拿到的是 400 加一次换号
+		// （实测首字 p50 从 2.2s 涨到 50s），而本地排队只多等一个请求的时间。
 		if best == nil {
-			best, bestFree, bestLoad, bestRelease = a, free, load, release
+			take(a, free, sessFree, load, release)
+			continue
+		}
+		if sessFree != bestSessFree {
+			if sessFree {
+				take(a, free, sessFree, load, release)
+			}
 			continue
 		}
 		if free != bestFree {
 			if free {
-				best, bestFree, bestLoad, bestRelease = a, free, load, release
+				take(a, free, sessFree, load, release)
 			}
 			continue
 		}
 		if load < bestLoad {
-			best, bestFree, bestLoad, bestRelease = a, free, load, release
+			take(a, free, sessFree, load, release)
 			continue
 		}
 		if load == bestLoad && release.Before(bestRelease) {
-			best, bestFree, bestLoad, bestRelease = a, free, load, release
+			take(a, free, sessFree, load, release)
 		}
 	}
 	return best
@@ -554,6 +575,7 @@ func (p *Pool) PickOtherIdle(exclude string) *Account {
 	defer p.mu.Unlock()
 	now := time.Now()
 	var best *Account
+	bestSessFree := false
 	bestLoad := math.MaxFloat64
 	var bestRelease time.Time
 	for _, a := range p.accounts {
@@ -578,9 +600,20 @@ func (p *Pool) PickOtherIdle(exclude string) *Account {
 		// 权重在每一层占用上都起作用，而全为 1 时它退化成 active 比较 ——
 		// 与加权重之前的行为逐字一致。
 		load := float64(active+1) / weight
-		if best == nil || load < bestLoad || (load == bestLoad && release.Before(bestRelease)) {
-			best, bestLoad, bestRelease = a, load, release
+		sessFree := p.sessionsFree(a.Name)
+		if best != nil {
+			switch {
+			case sessFree != bestSessFree:
+				if !sessFree {
+					continue // 换到一个会话槽也满的号，等于换个地方继续排队
+				}
+			case load < bestLoad:
+			case load == bestLoad && release.Before(bestRelease):
+			default:
+				continue
+			}
 		}
+		best, bestSessFree, bestLoad, bestRelease = a, sessFree, load, release
 	}
 	return best
 }

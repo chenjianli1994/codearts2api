@@ -619,6 +619,8 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 // 3 次，池子超过 3 个账号时可能永远轮不到有能力的那台），又会给健康账号记错误、
 // 累计到阈值就冷却 10 分钟。所以按能力优先挑号。
 func (h *Handler) pickAccount(tried map[string]bool, model string) *pool.Account {
+	// 先同步「哪些号的华为会话槽快满了」，否则本地看谁都空闲。
+	h.feedSessionCounts()
 	want := strings.ToLower(upstream.CanonicalModel(model))
 	if acct := h.pickByCatalog(tried, want); acct != nil {
 		return acct
@@ -637,15 +639,23 @@ func (h *Handler) pickAccount(tried map[string]bool, model string) *pool.Account
 
 // pickByCatalog 在已发现目录的健康账号里挑第一个能服务该模型的。
 func (h *Handler) pickByCatalog(tried map[string]bool, wantLower string) *pool.Account {
-	for _, acct := range h.cfg.Pool.Accounts() {
-		if acct == nil || tried[acct.Name] || !h.cfg.Pool.Healthy(acct.Name) {
-			continue
-		}
-		if models, known := upstream.AccountModels(acct.UID); known && catalogHas(models, wantLower) {
-			if st, _ := modelAvailability(acct.UID, wantLower); st == availUnusable {
-				continue // 该账号实测调不通这个模型，别选它
+	// 两遍扫：先只在「华为会话槽没满」的号里挑，挑不到才放宽到全部。
+	// 目录里通常有好几个号能服务同一个模型，第一遍就能挑到；放宽那遍是为了
+	// 「全都满槽」时仍然有号可用 —— 排队总比直接 503 好。
+	for pass := 0; pass < 2; pass++ {
+		for _, acct := range h.cfg.Pool.Accounts() {
+			if acct == nil || tried[acct.Name] || !h.cfg.Pool.Healthy(acct.Name) {
+				continue
 			}
-			return acct
+			if pass == 0 && !h.cfg.Pool.SessionsFree(acct.Name) {
+				continue
+			}
+			if models, known := upstream.AccountModels(acct.UID); known && catalogHas(models, wantLower) {
+				if st, _ := modelAvailability(acct.UID, wantLower); st == availUnusable {
+					continue // 该账号实测调不通这个模型，别选它
+				}
+				return acct
+			}
 		}
 	}
 	return nil
@@ -955,6 +965,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 因此：最多换 stickySwitchLimit 次；换到新号后本账号的短退避额度重置
 				// （新账号是新队列，值得再给 3 次机会）；到上限后就老实在这个号上等。
 				if switchCount < switchLimit && retry < 6 {
+				h.feedSessionCounts()
 					if alt := h.cfg.Pool.PickOtherIdle(acct.Name); alt != nil {
 						if h.cfg.Pool.AcquireLockWait(alt.Name, 5*time.Second) {
 							log.Printf("upstream queue limit: switch account %s -> %s (retry=%d switch=%d/%d)",
@@ -1613,6 +1624,41 @@ func (h *Handler) forgetStickyIfProvisional(convID, acct string) {
 		delete(h.convAcct, convID)
 	}
 	h.convMu.Unlock()
+}
+
+// sessionCountsByAccount 统计每个账号当前绑定的会话数，供选号避开「会话槽已满」的号。
+//
+// 华为侧一个账号最多 3 个并发会话（TM.00001041），会话按 chat_id 计、请求跑完也
+// 不立刻释放（实测 15–60s）。池子的 activeConcurrent 只看得见在途请求，看不见这
+// 条上限，于是「本地有空槽」的号照样回 400，接着触发换号 —— 而换号会在新账号上
+// 再开一个会话，越换越满，首字 p50 从 2.2s 涨到 50s。
+//
+// 过期绑定按已释放处理（与 stickyAccount 判 TTL 的口径一致），否则账号会永远被
+// 记成满槽，选号再也轮不到它。
+func (h *Handler) sessionCountsByAccount() map[string]int {
+	h.convMu.Lock()
+	defer h.convMu.Unlock()
+	if len(h.convAcct) == 0 {
+		return nil
+	}
+	now := time.Now()
+	ttl := h.sessionTTL()
+	counts := make(map[string]int, len(h.convAcct))
+	for _, pin := range h.convAcct {
+		if pin.acct == "" || !pin.at.Add(ttl).After(now) {
+			continue
+		}
+		counts[pin.acct]++
+	}
+	return counts
+}
+
+// feedSessionCounts 把当前会话占用同步给账号池。选号（含换号）前都要调一次。
+func (h *Handler) feedSessionCounts() {
+	if h.cfg.Pool == nil {
+		return
+	}
+	h.cfg.Pool.SetSessionCounts(h.sessionCountsByAccount())
 }
 
 func (h *Handler) sessionTTL() time.Duration {

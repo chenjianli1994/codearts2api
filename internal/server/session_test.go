@@ -160,3 +160,39 @@ func TestStickyHitIsMorePatientThanNew(t *testing.T) {
 		t.Fatalf("命中会话的换号预算 %d 必须小于新会话的 %d", stickyHitSwitchLimit, stickySwitchLimit)
 	}
 }
+
+// 会话占用统计：过期绑定与空账号按「已释放」处理 —— 否则账号会永远被记成满槽，
+// 选号再也轮不到它（华为侧会话最迟 60s 就该归还）。
+func TestSessionCountsByAccountSkipsExpiredAndEmpty(t *testing.T) {
+	h := &Handler{cfg: Config{Session: SessionConfig{Enabled: true, TTL: time.Minute}},
+		convAcct: map[string]convPin{
+			"a": {acct: "acct1", at: time.Now()},
+			"b": {acct: "acct1", at: time.Now()},
+			"c": {acct: "acct2", at: time.Now().Add(-2 * time.Minute)},
+			"d": {acct: "", at: time.Now()},
+		}}
+
+	counts := h.sessionCountsByAccount()
+	if counts["acct1"] != 2 {
+		t.Fatalf("acct1 应有 2 个会话，得到 %d", counts["acct1"])
+	}
+	if _, ok := counts["acct2"]; ok {
+		t.Fatalf("过期绑定不该计入：%v", counts)
+	}
+	if _, ok := counts[""]; ok {
+		t.Fatalf("空账号不该计入：%v", counts)
+	}
+}
+
+func TestSessionCountsByAccountEmptyWithoutBindings(t *testing.T) {
+	h := &Handler{cfg: Config{}}
+	if got := h.sessionCountsByAccount(); got != nil {
+		t.Fatalf("没有绑定时应返回 nil，得到 %v", got)
+	}
+}
+
+// 池子没接上时（cfg.Pool 为 nil）喂数不该 panic：只做协议的单测就是这样构造的。
+func TestFeedSessionCountsWithoutPoolIsNoop(t *testing.T) {
+	h := &Handler{cfg: Config{}, convAcct: map[string]convPin{"a": {acct: "x", at: time.Now()}}}
+	h.feedSessionCounts()
+}
