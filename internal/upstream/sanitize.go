@@ -28,6 +28,15 @@ var ccKvRe = regexp.MustCompile("(?i)\\bcc_[a-z0-9_]+=[^;\\n]*;?[ \t]*")
 // 裸串同样能命中逐字匹配，做最小缩写 header → hdr。
 var bareHdrRe = regexp.MustCompile("(?i)x-anthropic-billing-hdr")
 
+// identityRe 身份句剥离层：`You are an AI agent powered by <brand>.` 这类
+// 首句整句删除（含句号），后文原样保留。
+// 为什么单独一层：上游按句式判「是不是某个 agent」，命中会回 400 code=11-128
+// 并把 (账号,模型) 打进冷却；删掉这一句能消掉 system 来源的指纹，且不改语义。
+// 只认「powered by / built on」：`You are a helpful assistant.` 这类通用自述不动。
+// 注意句号歧义：模型名自带点（deepseek-v4.1-flash），不能按「第一个点」截句；
+// 用「首个点必须后接空白或串尾」来收句，顺带吃掉句末一个空白，避免删完粘句。
+var identityRe = regexp.MustCompile(`(?i)\byou are an? (?:ai|coding)? ?(?:agent|assistant) (?:powered by|built on)[^\n]*?\.(?:\s+|$)`)
+
 // 两个运行期开关，由 cmd/server 启动时按 config.json 设置。
 var (
 	sanitizeOutbound   atomic.Bool
@@ -82,6 +91,17 @@ func SanitizeText(text string) string {
 	return strings.TrimSpace(text)
 }
 
+// SanitizeSystemPrompt 系统提示词净化：先剥身份句，再走通用指纹剥离。
+// 只用于 system/developer 消息：用户消息里的自我介绍属于用户内容，不该被改。
+func SanitizeSystemPrompt(text string) string {
+	if !identityRe.MatchString(text) {
+		return SanitizeText(text)
+	}
+	text = identityRe.ReplaceAllString(text, "")
+	text = SanitizeText(text)
+	return strings.TrimSpace(text)
+}
+
 // sanitizeContent 兼容字符串与多模态数组：只动 text part，image 等不动。
 func sanitizeContent(v any) (any, bool) {
 	switch c := v.(type) {
@@ -100,6 +120,33 @@ func sanitizeContent(v any) (any, bool) {
 				continue
 			}
 			if s := SanitizeText(text); s != text {
+				m["text"] = s
+				changed = true
+			}
+		}
+		return c, changed
+	}
+	return v, false
+}
+
+// sanitizeSystemContent 系统提示词的内容体净化：字符串与多模态数组都只动 text part。
+func sanitizeSystemContent(v any) (any, bool) {
+	switch c := v.(type) {
+	case string:
+		s := SanitizeSystemPrompt(c)
+		return s, s != c
+	case []any:
+		changed := false
+		for _, p := range c {
+			m, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			text, ok := m["text"].(string)
+			if !ok {
+				continue
+			}
+			if s := SanitizeSystemPrompt(text); s != text {
 				m["text"] = s
 				changed = true
 			}
@@ -142,8 +189,14 @@ func sanitizeToolCalls(v any) bool {
 func SanitizeOutboundMessages(messages []map[string]any) bool {
 	changed := false
 	for _, m := range messages {
+		role, _ := m["role"].(string)
 		if c, ok := m["content"]; ok {
-			if nc, ch := sanitizeContent(c); ch {
+			if role == "system" || role == "developer" {
+				if nc, ch := sanitizeSystemContent(c); ch {
+					m["content"] = nc
+					changed = true
+				}
+			} else if nc, ch := sanitizeContent(c); ch {
 				m["content"] = nc
 				changed = true
 			}
