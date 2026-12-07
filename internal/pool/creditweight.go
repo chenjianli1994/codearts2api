@@ -100,13 +100,20 @@ func (p *Pool) weightOf(a *Account) float64 {
 	return w * p.creditMultiplier(a.UID)
 }
 
-// IsCreditMinus 报告该账号今日积分是否为负档（倍率 < 1.0，即今日净增 ≤ 0）。
+// IsCreditMinus 报告该账号今日积分是否为负档（倍率 < 1.0）。
+//
+// 分界线由**面板**定义（`server/services/weightfeed.py` 的 TIER_THRESHOLD = 5 分，
+// 一起写进快照的 `plus_from` 字段）：今日净增不足 5 分即写 `mult: 0.5`，
+// 于是这里按倍率判就等价于「净增 < 5」。上游不重复算那条线，避免两处阈值漂移。
 // 没有快照时按中性（1.0）处理，返回 false。
 func (p *Pool) IsCreditMinus(uid string) bool {
 	return p.creditMultiplier(uid) < creditWeightDefault
 }
 
-// IsCreditPlus 报告该账号今日积分是否为正档（倍率 > 1.0，即今日净增 > 0）。
+// IsCreditPlus 报告该账号今日积分是否为正档（倍率 > 1.0，即今日净增 >= 5 分）。
+//
+// 与 IsCreditMinus 同一条分界线（面板侧 TIER_THRESHOLD），用于挑「粘性会话
+// 可以迁过去」的替代号：只有正档号才值得把会话从负档号上搬过去。
 // 没有快照时按中性（1.0）处理，返回 false。
 func (p *Pool) IsCreditPlus(uid string) bool {
 	return p.creditMultiplier(uid) > creditWeightDefault
