@@ -1258,7 +1258,14 @@ func buildUpstreamMessages(req *chatRequest, toolsOn bool) []upstream.ChatMessag
 	for i, m := range req.Messages {
 		switch m.Role {
 		case "system", "user":
-			out = append(out, upstream.ChatMessage{Role: m.Role, Content: m.Text})
+			// 带分片（图片等）时把原始分片数组原样上送：华为 /api/v2/chat/completions
+			// 的 content 支持 OpenAI 多模态数组，而 m.Text 只是拍平后的纯文本，
+			// 用它就会把图片整段丢掉（2026-12-11 实测：带图请求只回一句「没有附图像」）。
+			content := any(m.Text)
+			if len(m.Parts) > 0 {
+				content = partsAsAny(m.Parts)
+			}
+			out = append(out, upstream.ChatMessage{Role: m.Role, Content: content})
 		case "assistant":
 			reasoning := m.ReasoningContent
 			wire := upstream.ChatMessage{Role: "assistant", Content: m.Text, ReasoningContent: &reasoning}
@@ -1285,6 +1292,16 @@ func buildUpstreamMessages(req *chatRequest, toolsOn bool) []upstream.ChatMessag
 				})
 			}
 		}
+	}
+	return out
+}
+
+// partsAsAny 把分片数组转成 []any：sanitizeContent 只认 []any（只动 text part，
+// 图片等其它分片原样保留），而 json.Marshal 对两种形态的输出完全一致。
+func partsAsAny(parts []map[string]any) []any {
+	out := make([]any, 0, len(parts))
+	for _, p := range parts {
+		out = append(out, p)
 	}
 	return out
 }
