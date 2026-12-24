@@ -795,9 +795,17 @@ func (p *Pool) RefreshToken(name string) error {
 		return fmt.Errorf("save token: %w", err)
 	}
 	acct.mu.Lock()
-	acct.disabled = false
-	acct.disabledReason = ""
-	acct.lastErr = ""
+	// 手动停用（面板 /disable）要保留；因 token 过期而自动停用的账号，
+	// 刷新成功说明凭证已恢复，应重新进入调度。
+	manualPause := acct.disabled &&
+		acct.disabledReason != "" &&
+		acct.disabledReason != "token expired; re-login required" &&
+		acct.disabledReason != "refresh_token expired; re-login required"
+	if !manualPause {
+		acct.disabled = false
+		acct.disabledReason = ""
+		acct.lastErr = ""
+	}
 	acct.lastValidated = time.Now()
 	acct.mu.Unlock()
 	log.Printf("pool token refreshed manually account=%s", name)
